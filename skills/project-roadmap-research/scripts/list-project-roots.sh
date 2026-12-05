@@ -57,7 +57,7 @@ trap cleanup EXIT
 while IFS= read -r file; do
   dir="$(dirname "$file")"
   printf '%s\n' "$dir" >> "$TMP_AGENTS"
-done < <(rg --files -g 'AGENTS.md' "$ROOT")
+done < <(rg --files -g 'AGENTS.md' -g 'CLAUDE.md' "$ROOT")
 
 sort -u "$TMP_AGENTS" -o "$TMP_AGENTS"
 

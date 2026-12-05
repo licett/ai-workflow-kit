@@ -26,7 +26,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-MEMORY_DIR = Path.home() / ".claude" / "projects" / "-Users-pig-project-arbitrage-betting-polyinit" / "memory"
+def _default_memory_dir() -> Path:
+    slug = "-" + str(REPO_ROOT).lstrip("/").replace("/", "-")
+    return Path.home() / ".claude" / "projects" / slug / "memory"
+
+
+MEMORY_DIR = _default_memory_dir()
 
 SOURCES = {
     "pitfalls": "docs/qa/pitfalls_archive/*.md",

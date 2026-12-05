@@ -1,72 +1,45 @@
 ---
 name: spec-arch-adapter
-description: Bootstrap or repair a repository's spec documentation architecture (README/CLAUDE.md/docs index/progress/module maps) and adapt projects to the standard layout.
+description: Bootstrap or audit a repository's spec documentation architecture (AGENTS.md, CLAUDE.md, docs index, progress/pitfalls, sprint layout, or pentest dossier shell with dual-protocol hooks and repo-local pentest skills).
 ---
 
 # Spec Architecture Adapter
 
-Use this skill when you need to rebuild or adapt a project to the standard spec documentation architecture.
-
 ## Quick Start
 
-- **Default (write, full)**
-  - `python ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile full`
+- **Software project (full layout)**:
+  ```bash
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile full
+  ```
+- **Software project (minimal layout)**:
+  ```bash
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile minimal
+  ```
+- **Pentest engagement dossier shell** (assessment spine + data tree + pentest `AGENTS.md` + `h-gates-stop.sh` + `h-gates-agy-adapter.py` + `.agents/hooks.json` + auto-linked `docs/ptes-runbook.md` + repo-local `.claude/skills/` & `.agents/skills/` for `pentest-drive`/`pentest-pair`/`kb-lookup`):
+  ```bash
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile pentest [--runbook-path <path>]
+  ```
+- **Read-only audit**:
+  ```bash
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode audit --profile full --print-json
+  ```
+- Pass `--update-existing` ONLY when explicitly asked to overwrite existing files.
 
-- **Read-only audit**
-  - `python ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode audit --profile full --print-json`
+## Automatic Symlinks & Hygiene
+- In `--mode write`, the script **automatically creates (and repairs broken symlinks for)**:
+  - `docs/proxy-guide.md -> ~/project/family_network/docs/proxy-guide.md` (when the shared guide exists locally; register any new sing-box port in that single registry).
+  - In `--profile pentest`: `docs/ptes-runbook.md -> ~/project/obsidian/20-Topics/兵器库-主流程runbook-PTES对齐.md` (override via `--runbook-path`), plus repo-local symlinks for `pentest-drive`, `pentest-pair`, and `kb-lookup` under both `.claude/skills/` and `.agents/skills/` (discovered by Claude Code, Codex, and Antigravity).
+- Manual post-step for pentest engagements: fill `docs/opsec/opsec-policy.md` if project-specific OPSEC rules apply.
 
-- **Minimal profile** (fewer placeholders)
-  - `--profile minimal`
+## What It Creates (Software Profiles)
+- Entry docs: `README.md`, `README.en.md`, `AGENTS.md` (with Always-On Read-Only Analysis Guard), `CLAUDE.md`
+- Navigation & cursors: `docs/README.md`, `docs/task/progress.md`, `docs/sprint/README.md`, `docs/spec/README.md`, `docs/design/README.md`
+- Full profile additions: `docs/rules/PROJECT_RULES.md`, `docs/review/ai-workflow.md` (single source of truth for detailed workflow), `docs/qa/tests_guideline.txt`, `docs/qa/pitfalls.md`, `docs/qa/pitfalls_archive/README.md`, `docs/research/README.md`
+- Module maps: `config/README.md`, `src/*/README.md` (only for directories that already exist)
 
-- **Overwrite existing files** (only when explicitly requested)
-  - `--update-existing`
-
-## What It Creates (when missing)
-
-- Entry docs: `README.md`, `README.en.md`, `AGENTS.md`, `CLAUDE.md`
-- Docs index: `docs/README.md`
-- Progress cursor: `docs/task/progress.md`
-- Sprint/spec/design indexes: `docs/sprint/README.md`, `docs/spec/README.md`, `docs/design/README.md`
-- Optional (full profile): `docs/rules/PROJECT_RULES.md`, `docs/review/ai-workflow.md`, `docs/qa/tests_guideline.txt`, `docs/research/README.md`
-- Module maps: `config/README.md`, `src/*/README.md` (only when directories exist)
-
-## Template Sources
-
-- Fixed templates copied from this project:
-  - `docs/rules/PROJECT_RULES.md`
-  - `docs/review/ai-workflow.md`
-  - `docs/qa/tests_guideline.txt`
-- `AGENTS.md` uses a fixed template with small generated fields (languages/entrypoints/tests).
-
-## Workflow
-
-1. Run the script in **write** mode to create missing files.
-2. Review the summary and refine placeholders as needed.
-3. If the repo has progress rules, update `docs/task/progress.md` and commit changes.
-4. If new directories/entrypoints exist, add or update module map README files.
-
-## Content Generation Gate (required)
-
-Before filling any narrative content beyond detected facts, run an in-depth project exploration. Use this prompt:
-
-```
-We will conduct an in-depth exploration of this project.
-
-Objectives:
-- Understand the project's background, design, and core objectives.
-- Develop familiarity with the architecture and implementation details.
-- Identify current status, pending tasks, issues, and risks.
-```
-
-Rules:
-- Cite sources using file paths when writing summaries.
-- If evidence is insufficient, keep placeholders or mark TBD.
-- Include an explicit "Evidence Index" list of file paths in the final report.
-- Current status/risks must be sourced from docs/task/progress.md or sprint docs.
-
-## Notes
-
-- The script never deletes files.
-- Existing files are not overwritten unless `--update-existing` is provided.
-- Module maps are created only for directories that exist.
-- Templates are intentionally minimal; fill in project-specific details after bootstrap.
+## Content Generation Gate
+Before filling narrative summaries beyond detected facts:
+1. Explore architecture, entrypoints, tests, and `docs/task/progress.md` / sprint docs.
+2. Cite file paths for every factual claim and list an explicit `Evidence Index`.
+3. Keep placeholders (`TBD`) whenever evidence is insufficient; never invent architecture or status.
+4. Script never deletes files and never overwrites without `--update-existing`.

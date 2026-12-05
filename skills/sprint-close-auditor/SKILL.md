@@ -1,64 +1,63 @@
 ---
 name: sprint-close-auditor
-description: Sprint closeout audit that reconciles sprint/backlog/progress docs with code and tests. Use when the user asks whether a sprint is truly complete, what remains, and what blockers or risks must be resolved before closure.
+description: Evidence-backed sprint closeout audit reconciling sprint docs, code, mechanical test re-execution, dual-repo baselines, and runtime/image parity. Use when verifying whether a sprint is truly Complete, Partial, or Blocked before freezing a release tag.
 ---
 
 # Sprint Close Auditor
 
 ## Goal
-Provide an evidence-backed closeout verdict for a sprint: complete, partial, or blocked.
+Issue a verifiable closeout verdict (`Complete` / `Partial` / `Blocked`) backed by independent mechanical test execution on an immutable commit—never by self-reported prose.
 
 ## Trigger shortcuts
-- Treat these as equivalent intents when this skill is named:
-  - `/sprint-close-auditor sprint5 close`
-  - `/sprint-close-auditor s5 close`
-  - `/sprint-close-auditor closeout sprint5`
-- Map `sprintN` to `docs/sprint/sprintN.md` by default.
+- `/sprint-close-auditor sN close` / `closeout sprintN` -> maps to `docs/sprint/sprintN.md`.
 
 ## Workflow
 
-### 1) Scope setup
-- Read `CLAUDE.md` first.
-- Load sprint source doc (`docs/sprint/sprintN.md`) and `docs/task/progress.md`.
-- Include linked backlog/pack sections when referenced.
+### Step 1: Scope & baseline setup
+- Read `AGENTS.md` (fallback `CLAUDE.md`), `docs/sprint/sprintN.md`, `docs/task/progress.md`, and active `pitfalls.md` (`docs/task/` or `docs/qa/`).
+- Identify repository topology: single repo vs **dual-repo** (separate decision/ledger repo and implementation repo). Record branch, resolved immutable `base_sha`, `candidate_sha`, and baseline tag for each repo.
 
-### 2) Task inventory and normalization
-- Enumerate sprint tasks and DoD items from docs.
-- Normalize each item into one row with: id/title, expected artifact, expected test evidence.
-- Mark declared status from docs (`done`, `in progress`, `todo`, unknown).
-
-### 3) Evidence reconciliation
-- Check implementation evidence in code paths.
-- Check verification evidence (tests, commands, reports, logs).
-- Compare doc status versus code/test reality and flag drift.
-
-### 4) Finding classification
-Classify each finding as:
-- `P0` Blocking gap (task marked done but missing core implementation or failing behavior)
-- `P1` High risk gap (implemented but missing required tests/guards)
-- `P2` Medium drift (doc inconsistency, weak acceptance evidence)
-- `P3` Low cleanup
-
-### 5) Rebuild pitfalls index (sprint close 时强制)
+### Step 2: Mandatory mechanical closeout gate (Non-Author Re-Execution)
+Execute the closeout checker directly against the implementation repo with the project's native acceptance test command (never infer test pass from `closeout.md` or commit messages):
 ```bash
-PYTHONPATH=. python3 scripts/build_pitfalls_index.py
+python3 ~/.claude/skills/sprint-close-auditor/scripts/devflow_check.py \
+  --mode close \
+  --repo <impl_repo> \
+  [--ledger-repo <ledger_repo>] \
+  --base <base_sha> \
+  --expected-head <candidate_sha> \
+  --sprint docs/sprint/sprintN.md \
+  --run-cmd "<native_test_cmd>"
 ```
-新增的 archive 会被自动索引，下个 sprint 启动时 CC/Codex 检索更准确。
+**Hard blockers (`exit 1` -> verdict strictly capped at `Partial` or `Blocked`)**:
+- Dirty working tree (implementation or ledger repo)
+- `HEAD != expected candidate_sha` (stale or mismatched SHA)
+- Missing `--run-cmd`, non-zero exit code, `0` tests executed, or unexempted `SKIP` in test output
+- Explicitly declared existing file missing in sprint spec
 
-### 6) Closeout output
-Return in this order:
-1. Sprint verdict: `Complete` / `Partial` / `Blocked`
-2. Completion matrix (task-by-task)
-3. Findings by severity with file/doc evidence
-4. Required actions to close sprint
-5. Residual risks
-6. **Compound knowledge**: 本 sprint 沉淀了哪些 solutions / 更新了哪些现有 solutions
+*(Progress/pitfalls line-count checks emit warnings only; never let doc-length warnings trigger destructive deletion of context.)*
 
-## Safety rails
-- Do not mark sprint complete without evidence for code and tests.
-- Prefer verifiable facts over interpretation.
-- If evidence is missing, report as a gap instead of assuming completion.
-- Keep scope to sprint closeout; avoid unrelated optimization work.
+### Step 3: Code, runtime & build parity reconciliation
+1. Enumerate every sprint Pack and DoD item; verify code evidence (`file:line`) and test evidence against reality—flag doc/code drift.
+2. **Runtime & artifact parity** (for deployed services/containers/binaries): verify `source HEAD SHA == built binary/image VCS revision == live soak/canary/selfcheck evidence`. Source HEAD passing unit tests does NOT prove runtime parity.
+3. **Secret & migration hygiene**: confirm zero leaked secrets/credentials and verify DB/config migration boundaries match sprint scope.
 
-## Resources
-- See `references/closeout-template.md` for matrix format and verdict rules.
+### Step 4: Severity & burden-of-proof classification
+- `P0` Blocking: marked done but missing core behavior, failing test/runtime check, security/isolation regression, or unverified irreversible change.
+- `P1` High: implemented but missing required acceptance test/guard, unarchived closeout ledger, or unresolved review finding.
+- `P2` Medium: doc/metric wording drift, bounded non-blocking UX/edge mismatch.
+- `P3` Low: minor cleanup.
+- **Burden-of-proof downgrade**: any claim lacking current-HEAD proof downgrades (`done -> implemented but unverified`, `GO -> needs more evidence`).
+
+### Step 5: Closeout transition loop (`Partial -> Complete`)
+If initial audit is `Partial` (zero `P0`, open `P1`/key `P2`):
+- Record the initial finding table (`Partial`).
+- After fixes are committed to a new clean `candidate_sha` (or non-blocking `P2/P3` items are explicitly deferred to Sprint N+1 with documented risk & owner rationale), re-run Step 2 on the final `candidate_sha`, verify closure, and record the **Verdict Transition (`Partial -> Complete`)** plus freeze tag.
+
+### Step 6: Output (see `references/closeout-template.md`)
+1. Audit baseline (single/dual repo, immutable SHAs, image/binary digests if applicable)
+2. Verdict & disposition table (including `Partial -> Complete` transition if resolved)
+3. Task-by-task completion matrix (`Task | Doc Status | Code Evidence | Mechanical Test & Runtime Evidence | Audit Status`)
+4. Findings by severity (`P0-P3`) with `file:line`
+5. Deferred items carried to Sprint N+1 (explicit risk rationale)
+6. Compound knowledge: pitfalls/memory updated this sprint

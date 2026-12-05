@@ -48,8 +48,6 @@ DEFAULT_MODULE_DIRS = [
     "src/monitor",
     "src/servers",
     "src/utils",
-    "src/data/bet365",
-    "src/data/pinnacle",
 ]
 
 PITFALLS_TEMPLATE = """摘要：活跃坑位索引（完整 RCA 与历史快照见 `docs/qa/pitfalls_archive/`）。
@@ -172,6 +170,36 @@ def render_template(rel, template, context):
     if rel in RAW_TEMPLATE_KEYS:
         return template
     return template.format(**context)
+
+
+def load_pentest_templates():
+    """Load every file under templates/pentest/ keyed by repo-relative path.
+
+    The directory layout mirrors the target repo, so each file's relative path
+    is exactly where it should be written. This keeps the pentest shell
+    declarative: drop a file in templates/pentest/<path> and it gets scaffolded.
+    """
+    base = os.path.join(SKILL_DIR, "templates", "pentest")
+    templates = {}
+    if not os.path.isdir(base):
+        return templates
+    for dirpath, _dirs, files in os.walk(base):
+        for name in files:
+            abs_path = os.path.join(dirpath, name)
+            rel = os.path.relpath(abs_path, base).replace(os.sep, "/")
+            with open(abs_path, "r", encoding="utf-8") as f:
+                templates[rel] = f.read()
+    return templates
+
+
+def render_pentest_template(content, project_name, date):
+    """Render a pentest template via targeted token replacement.
+
+    Uses __PROJECT_NAME__ / __DATE__ tokens (never str.format) so markdown
+    tables, code fences, shell variables and literal braces in templates cannot
+    break rendering.
+    """
+    return content.replace("__PROJECT_NAME__", project_name).replace("__DATE__", date)
 
 
 def _glob_in_root(root, pattern):
@@ -427,11 +455,140 @@ def detect_sprint_files(root):
     return names
 
 
+def _run_pentest(root, project_name, date, args):
+    """Scaffold an authorized-security-acceptance dossier shell.
+
+    Writes every file under templates/pentest/ (layout mirrors the target repo)
+    applying __PROJECT_NAME__ / __DATE__ token replacement. Honors --mode
+    (audit reports missing without writing) and --update-existing just like the
+    software-dev path. Returns None (prints its own summary / JSON).
+    """
+    templates = load_pentest_templates()
+    created = []
+    skipped = []
+    missing = []
+    for rel in sorted(templates):
+        path = os.path.join(root, rel)
+        exists = os.path.exists(path)
+        if exists and not args.update_existing:
+            skipped.append(rel)
+            continue
+        if not exists:
+            missing.append(rel)
+        if args.mode == "write":
+            content = render_pentest_template(templates[rel], project_name, date)
+            result = write_file(path, content, overwrite=args.update_existing)
+            if result in ("created", "updated"):
+                created.append(rel)
+    summary = {
+        "root": root,
+        "mode": args.mode,
+        "profile": args.profile,
+        "missing": missing,
+        "created": created,
+        "skipped": skipped,
+        "module_maps": [],
+    }
+    if args.print_json:
+        print(json.dumps(summary, ensure_ascii=True, indent=2))
+    else:
+        print("Spec architecture summary")
+        print(f"root: {root}")
+        print(f"mode: {args.mode}")
+        print(f"profile: {args.profile}")
+        print(f"missing: {len(missing)}")
+        print(f"created: {len(created)}")
+        print(f"skipped: {len(skipped)}")
+        print("module_maps: 0")
+
+
+def _ensure_valid_symlink(link, target, label):
+    """Create symlink, repairing broken symlinks while never overwriting real files."""
+    if os.path.islink(link):
+        if os.path.exists(link) and os.path.realpath(link) == os.path.realpath(target):
+            return
+        if not os.path.exists(link):
+            os.unlink(link)
+            os.symlink(target, link)
+            print(f"  repaired broken symlink {label} -> {target}")
+            return
+        return
+    if os.path.exists(link):
+        return
+    os.symlink(target, link)
+    print(f"  linked {label} -> {target}")
+
+
+def _link_proxy_guide(root):
+    """docs/proxy-guide.md → ~/project/family_network/docs/proxy-guide.md
+    全项目共享代理指南(端口规则 / 实例注册表 / 创建 SOP),单一来源,防各项目内容漂移。
+    全局源不存在或已有实文件时跳过；若存在断链则自动修复。"""
+    target = os.path.expanduser("~/project/family_network/docs/proxy-guide.md")
+    if not os.path.exists(target):
+        return
+    docs_dir = os.path.join(root, "docs")
+    ensure_dir(docs_dir)
+    link = os.path.join(docs_dir, "proxy-guide.md")
+    _ensure_valid_symlink(link, target, "docs/proxy-guide.md")
+
+
+def _link_ptes_runbook(root, runbook_path=None):
+    """Auto-mount docs/ptes-runbook.md symlink for pentest profile."""
+    target = os.path.expanduser(
+        runbook_path or "~/project/obsidian/20-Topics/兵器库-主流程runbook-PTES对齐.md"
+    )
+    if not os.path.exists(target):
+        print(f"  WARN: vault runbook not found at {target}; mount docs/ptes-runbook.md manually.")
+        return
+    docs_dir = os.path.join(root, "docs")
+    ensure_dir(docs_dir)
+    link = os.path.join(docs_dir, "ptes-runbook.md")
+    _ensure_valid_symlink(link, target, "docs/ptes-runbook.md")
+
+
+def _mount_pentest_skills(root):
+    """Mount repo-local heavy pentest skills: symlink in .claude/skills (CC) + managed copy in .agents/skills (agy + Codex)."""
+    import shutil
+
+    kit_root = os.path.abspath(os.path.join(SKILL_DIR, "..", ".."))
+    pentest_src = os.path.join(kit_root, "skills-pentest")
+    if not os.path.isdir(pentest_src):
+        return
+    marker = ".managed-by-ai-workflow-kit"
+    for sk in ("pentest-drive", "pentest-pair", "kb-lookup"):
+        src = os.path.join(pentest_src, sk)
+        if not os.path.isdir(src):
+            continue
+        # Claude Code follows repo-local symlinks
+        cc_dir = os.path.join(root, ".claude", "skills")
+        ensure_dir(cc_dir)
+        _ensure_valid_symlink(os.path.join(cc_dir, sk), src, f".claude/skills/{sk}")
+        # Antigravity (agy) enforces workspace boundary on .agents/skills -> use managed copy
+        ag_dir = os.path.join(root, ".agents", "skills")
+        ensure_dir(ag_dir)
+        ag_dst = os.path.join(ag_dir, sk)
+        if os.path.islink(ag_dst):
+            os.unlink(ag_dst)
+            shutil.copytree(src, ag_dst)
+            with open(os.path.join(ag_dst, marker), "w", encoding="utf-8") as mf:
+                mf.write(os.path.realpath(src) + "\n")
+        elif not os.path.exists(ag_dst):
+            shutil.copytree(src, ag_dst)
+            with open(os.path.join(ag_dst, marker), "w", encoding="utf-8") as mf:
+                mf.write(os.path.realpath(src) + "\n")
+        elif os.path.isfile(os.path.join(ag_dst, marker)):
+            shutil.rmtree(ag_dst)
+            shutil.copytree(src, ag_dst)
+            with open(os.path.join(ag_dst, marker), "w", encoding="utf-8") as mf:
+                mf.write(os.path.realpath(src) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Spec architecture audit/bootstrap")
     parser.add_argument("--root", default=os.getcwd(), help="repo root")
     parser.add_argument("--mode", choices=["audit", "write"], default="write")
-    parser.add_argument("--profile", choices=["minimal", "full"], default="full")
+    parser.add_argument("--profile", choices=["minimal", "full", "pentest"], default="full")
+    parser.add_argument("--runbook-path", default=None, help="Custom path to ptes-runbook.md (pentest profile)")
     parser.add_argument("--update-existing", action="store_true")
     parser.add_argument("--print-json", action="store_true")
     args = parser.parse_args()
@@ -439,6 +596,15 @@ def main():
     root = os.path.abspath(args.root)
     project_name = os.path.basename(root.rstrip(os.sep)) or "Project"
     date = datetime.now().strftime("%Y-%m-%d")
+
+    if args.mode == "write":
+        _link_proxy_guide(root)
+
+    if args.profile == "pentest":
+        if args.mode == "write":
+            _link_ptes_runbook(root, args.runbook_path)
+            _mount_pentest_skills(root)
+        return _run_pentest(root, project_name, date, args)
 
     apply_template_overrides()
 

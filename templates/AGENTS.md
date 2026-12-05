@@ -1,115 +1,42 @@
 # Repository Guidelines
 
-本文件聚焦 AI/流程规则。项目概览与运行命令见 `README.md`；文档索引见 `docs/README.md`。
+本文件是项目常驻 AI/流程规则入口（兼容 Claude Code / Codex / Antigravity）。项目概览与运行命令见 `README.md`；文档索引见 `docs/README.md`；详细操作细则见 `docs/review/ai-workflow.md`。
 
 ## Project Context
-- Languages: {your_language}
-- Test commands: {your_test_command}
+- Languages: {languages}
+- Entry candidates: {entrypoints}
+- Test commands: {test_commands}
 
-## Coding Style & Naming Conventions
-<!-- Customize for your language/project -->
-- 命名规范：snake_case (函数/变量), PascalCase (类), UPPER_SNAKE_CASE (常量)
-- 优先最小改动，避免"顺手重构"
-- 注释只解释复杂意图，不写显而易见注释
-- 日志/字段名保持英文稳定 key；文档说明可中文
+## Hard Guardrails (Always-On)
+1. **只读诊断红线（Read-Only Analysis Guard）**：当用户**仅请求分析原因、查看日志、排查报错或评估方案**且未明确指令修改代码时，保持**严格只读**——只输出证据时间线、竞争假设与最小验证命令，**严禁编辑或写入任何工作树文件**。
+2. **三条证据红线**：
+   - **闭环验证**：任何“已完成 / 已修复 / 已验证 / GO”声明必须附匹配当前 `HEAD` 的可执行证据；缺证据按词表强制降级（`done -> implemented but unverified`、`root cause -> working hypothesis`、`GO -> needs more evidence`）。
+   - **事实驱动**：未验证的归因只能叫 `hypothesis`，不得写成 `root cause`。
+   - **Scope 内穷尽**：宣称“无法完成 / 不可测”前，必须在当前 scope 内给出可运行或可观察的证伪条件。
+3. **并发上限**：单批并行子代理严格 **≤ 4**。
+4. **安全卫生**：严禁提交或回显密钥、Cookie、私钥、真实 token 或本地敏感配置。
+5. **最小改动与 TDD**：先 Ask（规划范围 + 避坑检索），再 Code（观察式红灯 -> 最小绿灯 -> 必要重构）；禁止“顺手重构”无关模块；`SKIP` 绝不计为测试通过。
 
-## Testing Guidelines
-- TDD 约束：先写/补失败测试（RED），再实现（GREEN），最后做必要重构
-- 提交前至少保证"改动相关测试"通过
-- Bugfix 回合必须更新 `docs/qa/pitfalls.md` 的活跃坑位卡片
+## Execution Posture（默认推进直至当前 Scope 闭环）
+- 目标、范围与 DoD 清晰时直接执行至当前可评审单元完成，不做礼貌性停顿询问。
+- 仅在遇到真实需求歧义、不可逆/高风险操作、缺失无法推断的外部输入或重大架构 trade-off 时停下来确认。
 
-## Security & Configuration Tips
-- 不要提交密钥、Cookie、日志或本地配置
+## Task-Tier & 8-Element Contract
+- `T0`：纯事实查询 / 只读诊断（零文件改动）
+- `T1`：单文件、低风险改动（最小验证）
+- `T2`：跨 2+ 文件或接口/数据契约变更（强制 8 要素 spec）
+- `T3`：runtime / deploy / auth / 生产默认配置 / 不可逆迁移 / `GO-NO-GO`（T2 要求 + 回滚方案 + 运行态验收）
+- **8 要素（T2/T3 强制）**：`WHY` / `WHAT` / `WHERE` / `HOW MUCH` / `TRUTH / PROXY` / `PITFALLS HIT` / `DONE` / `DON'T`
 
-### LLM 实践内化（要点）
-- Ask→Code 双阶段：先用"计划草稿"（Ask）产出实现步骤，再进入代码改动（Code）
-- 编码前避坑检索（强制）：Ask 阶段先读 `docs/qa/pitfalls.md` 的 ACTIVE 卡片；涉及历史链路或复杂模块时，用知识库搜索：`python3 -m scripts.qa.search "<关键词>" --scope pitfalls`
-- 迭代闭环：将失败日志/测试输出粘贴给 Agent 做"错误驱动修复"；每轮只改必要最小集
-- 任务收敛：旁路想法不即刻实现，登记为 Sprint 内的 Pack
-- 测试优先：先写/补测试，再实现
+## Workflows & Document Hygiene
+- 详细 Ask→Code、Pack 模板与归档闭环见 `docs/review/ai-workflow.md`（单一真源，本文件不重复）。
+- 每轮结束更新 `docs/task/progress.md`（建议 ≤ 100 行，旧轮次归档至 `docs/task/archive/`）；Bugfix 同步更新活跃 `pitfalls.md`（`docs/task/pitfalls.md` 或 `docs/qa/pitfalls.md`，建议 ≤ 250 行）。
+- 提交前读取 `git status` 与相关 diff；用户说 `continue` 时直接从 `docs/task/progress.md` 下一步继续。
+- 正式发布/合并 `GO` 必须基于洁净工作树的不可变 `(base_sha, candidate_sha)` 与非作者机械重跑（`devflow_check.py --mode close --run-cmd`）；脏工作树预审结论上限恒为 `Partial`。
 
-## Execution Posture（默认执行直到当前 scope 完成）
-- 你是工程协作者，不是待命助手；目标、范围与完成定义足够清晰时，直接执行到当前 scope 完成
-- 当存在明确的下一步且属于当前任务的必需动作时，直接执行，不请求"是否继续"的许可
-- 汇报是为了同步证据与状态，不是转交执行责任
-- 一次交付至少应完成一个可评审的工作单元
-
-### 允许停下来询问的条件
-- 真实歧义会导致大概率偏离用户意图
-- 不可逆、高风险或越权操作
-- 缺少无法从仓库推断出的关键输入
-- 多个方案 tradeoff 差异重大，且仓库约定没有给出默认选择
-
-### 不允许停下来询问的情形
-- 可通过阅读代码、文档、测试推断出的下一步
-- 当前 scope 内显然还没完成，但只是"确认式礼貌提问"
-- 可逆的小实现选择
-- 已被本文件、Sprint 文档明确要求的动作
-
-## Workflows
-**Workflow Rules（规范化）**
-- 每轮结束前，更新 `docs/task/progress.md`：写入"今日进展/明日计划/风险与阻塞"
-- `docs/qa/pitfalls.md` 只保留 ACTIVE 卡片（目标 ≤ 250 行、≤ 10 张卡片）
-- Sprint close 必须执行 pitfalls 收口
-- 提交前确保 `docs/task/progress.md` 已更新并纳入提交
-- 合并/提交前必须读取 `git status` 与相关 diff
-- **Session-end 反思（强制）**：每轮提交前，对照以下清单自检：
-  1. **Pitfalls**：本轮是否经历了 debug 回合、方案反转、或意外行为？→ 更新 pitfalls.md
-  2. **Skill**：本轮是否发现了可复用的非显然方法？→ 创建或更新 skill
-  3. **Memory**：本轮是否学到了关于用户偏好、项目约束、或外部系统行为的新知识？→ 写入 auto-memory
-  4. 三项均为"否"时写一行 `Session-end review: nothing to persist` 即可
-
-### AI 协作红线与任务门禁
-
-#### 三条红线（CC / Codex 共用）
-- 红线一（闭环验证）：任何"已完成 / 已修复 / 已验证"声明，必须附匹配的完成证据
-- 红线二（事实驱动）：未验证的归因只能叫 `hypothesis`，不得直接写成 `root cause`
-- 红线三（scope 内穷尽）：说"不行"之前，必须在当前 scope 内走完系统性检索和假设验证
-
-#### Task-tier gating
-- `T0`：纯事实查询 / 无代码改动
-- `T1`：单文件、低风险。需要 Ask→Code、最小验证
-- `T2`：跨 2+ 文件、涉及接口/数据契约。必须使用 8 要素 spec
-- `T3`：runtime / deploy / core 文件。T2 要求外加 truth/proxy、回滚方案
-- 不确定时默认上调一级
-
-#### 八要素任务 spec（T2+ 强制）
-```
-WHY:     — 为什么做
-WHAT:    — 交付什么
-WHERE:   — 允许修改的文件域
-HOW MUCH: — 预计范围
-TRUTH / PROXY: — 真值口径与代理口径
-PITFALLS HIT: — 命中的 ACTIVE / archive 坑位
-DONE:    — 完成定义
-DON'T:   — 禁区
-```
-
-### Pack 规范（嵌入 Sprint 文档）
-- Pack 是面向一个明确子目标的"执行卡片"
-- 必须声明类型：`research_only` / `runtime_translation` / `deploy_gate` / `production_change`
-- 必须写清生产含义：`pass -> production impact` / `fail -> kill/freeze impact`
-- `honest negative result` 是有效交付；DoD 允许 kill/defer/freeze
-
-### CC-Codex Pair Programming Protocol
-<!-- 如果使用 cc-codex-pair skill，以下协议生效 -->
-- CC = 大脑: Sprint 规划、多专家审查、策略分析
-- Codex = 双手: 代码实现、测试编写、可行性终审、merge 拍板
-- 共识协议: AGREE / DISPUTE / PARTIAL（必须引用 file:line）
-- Codex 有实现可行性一票否决权和 merge 最终 GO/NO-GO
-
-## Documentation Navigation Map
-```
-project/
-├── AGENTS.md              ← 本文件
-├── README.md              ← 项目概览
-├── docs/
-│   ├── README.md          ← 文档索引入口
-│   ├── task/progress.md   ← 当前进度游标
-│   ├── sprint/            ← Sprint 设计 + Pack 执行卡片
-│   ├── qa/pitfalls.md     ← ACTIVE 坑位卡片
-│   ├── qa/pitfalls_archive/ ← 历史 RCA 归档
-│   └── spec/              ← 技术规格文档
-├── scripts/qa/            ← 知识检索工具
-└── tests/                 ← 测试目录
-```
+## Navigation Map
+- `README.md` / `docs/README.md` — 项目与文档入口
+- `docs/task/progress.md` — 活跃任务游标
+- `docs/sprint/` — Sprint 设计与 Pack 卡片
+- `docs/qa/pitfalls.md`（或 `docs/task/pitfalls.md`）— 活跃坑位卡片
+- `docs/review/ai-workflow.md` — 完整工作流与 Pack 模板
