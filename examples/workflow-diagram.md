@@ -1,68 +1,54 @@
-# Workflow Diagram
+# Workflow Diagram (v3.1)
 
-## 完整开发循环
+## 完整开发闭环
 
-```
-Sprint 设计
+```text
+spec_arch_audit.py (--profile full | minimal | impl-only)
     │
     ▼
-/sprint-design-reviewer  ◄── 专家面板评审设计文档
-    │
-    ├── Approve → 开工
-    ├── Conditional → 修补后开工
-    └── Reject → 重新设计
+Sprint 设计（docs/sprint/sprintN.md：具体 Tier + 8 要素 Pack）
     │
     ▼
-编码前避坑检索  ◄── 强制：查 pitfalls.md + pitfalls_archive/
+devflow_check.py --mode design + /sprint-design-reviewer (<=3 并发)
+    │
+    ├── GO → 开工
+    ├── PARTIAL → 修补设计缺口后开工
+    └── NO-GO → 重新设计
     │
     ▼
-Ask 阶段（计划草稿）
+编码前避坑检索（docs/task/pitfalls.md 或 legacy docs/qa/pitfalls.md）
     │
     ▼
-/tdd-loop-executor  ◄── RED → GREEN → REFACTOR 循环
+/tdd-loop-executor（Ask → 观察式红灯 → 最小绿灯 → 运行态验证）
     │
-    ├── 每轮更新 progress.md
-    ├── bugfix 必须更新 pitfalls.md
+    ├── 每轮更新 docs/task/progress.md
+    ├── bugfix 同步更新活跃 pitfalls.md
     └── continue → 从 progress.md 下一步继续
     │
     ▼
-/cross-review-gate  ◄── 4 专家交叉 review + 质量门禁
+/cross-review-gate（devflow_check --mode diff + Quick 内联 / 风险升档 <=4 专家 Gate）
     │
-    ├── Pass → 可提交
-    ├── Conditional Pass → 修复后提交
-    └── Fail → 修复 P0/P1 后重跑
-    │
-    ▼
-提交 & 文档收口
-    │
-    ├── progress.md 精简（≤ 100 行）
-    ├── pitfalls.md 收口（≤ 250 行）
-    └── 旧内容归档到 archive/
+    ├── GO（洁净 commit + 不可变 base_sha..candidate_sha）→ 进入收口
+    ├── Partial（脏工作树预审或待修 P2）→ 修复并提交
+    └── NO-GO → 修复 P0/P1 后重跑
     │
     ▼
-/sprint-close-auditor  ◄── 对账代码/测试/文档
+/sprint-close-auditor（devflow_check --mode close --sprint ... --run-cmd "<test_cmd>"）
     │
-    ├── Complete → Sprint 关闭
-    ├── Partial → 剩余任务进入下个 Sprint
+    ├── Complete → 洁净工作树 + SHA 绑定 + 0-SKIP 全绿，关闭 Sprint
+    ├── Partial → 剩余项转入下个 Sprint
     └── Blocked → 解除阻塞
 ```
 
-## 日常快速循环（不建 Sprint 的小改动）
+## 日常快速循环（低风险小改动）
 
-```
-查 pitfalls.md → Ask 计划 → TDD 写代码 → /code-review-expert → 提交
+```text
+查 pitfalls.md → Ask 计划 → TDD 写代码 → /cross-review-gate (Quick) → 提交
 ```
 
-## 外部模型建议验证
+## 只读排障与外部模型质证
 
-```
-GPT/Gemini 给出 review 建议
-    │
-    ▼
-/adversarial-cross-model-review
-    │
-    ├── Adopt → 执行修复
-    ├── Partial adopt → 调整后执行
-    ├── Reject → 忽略
-    └── Defer → 需要运行时验证
+```text
+仅分析日志/报错 ──▶ AGENTS.md 常驻只读红线（零文件修改，输出假设与验证命令）
+外部评审意见   ──▶ /adversarial-cross-model-review（源码核验 Adopt / Partial / Reject / Defer）
 ```

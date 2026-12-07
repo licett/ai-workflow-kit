@@ -1,12 +1,65 @@
 #!/usr/bin/env python3
+"""
+Spec Document Architecture bootstrap & doc-health auditor (v3.1).
+Zero external dependencies (Python 3 stdlib only).
+
+Key invariants:
+- Single physical template tree inside `skills/spec-arch-adapter/templates/`.
+- Resolves SKILL_DIR via `os.path.realpath(__file__)` (safe through client symlinks).
+- Unified profile manifest shared by `--mode audit` and `--mode write`.
+- 3-class file ownership: `create-only` (never overwritten), `kit-managed` (overwritten
+  on `--update-managed` ONLY when kit ownership is verified), and `merged` (JSON/marker merge).
+- `os.path.lexists()` + parent-directory root containment check (never writes through symlinks
+  or outside `--root`).
+- Single-pass `__TOKEN__` substitution (never `str.format`).
+- Pure JSON stdout when `--print-json` is set; strictly read-only in `--mode audit`.
+"""
+from __future__ import annotations
+
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
-SKILL_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+SCRIPT_REALPATH = os.path.realpath(__file__)
+SKILL_DIR = os.path.realpath(os.path.join(os.path.dirname(SCRIPT_REALPATH), ".."))
+KIT_ROOT = os.path.realpath(os.path.join(SKILL_DIR, "..", ".."))
+TEMPLATES_DIR = os.path.join(SKILL_DIR, "templates")
+
+MANAGED_SKILL_MARKER = ".managed-by-ai-workflow-kit"
+KIT_OWNERSHIP_MARKERS = (
+    "# managed-by: ai-workflow-kit",
+    "<!-- managed-by: ai-workflow-kit -->",
+    '"managed_by": "ai-workflow-kit"',
+)
+
+KNOWN_LEGACY_DIGESTS: dict[str, set[str]] = {
+    ".claude/hooks/h-gates-stop.sh": {
+        "1d0413f64ed474472df250369806accf48a94d1aa587946fe40ae3dc77f00c27",
+    },
+    "assessment/_internal/_templates/blocked-evidence.md": {
+        "12fcecbdd12f55a1c8e503aed9663ae133639205cd0a47b88cdf0454906940d4",
+    },
+    "assessment/_internal/_templates/skeptic-prompt.md": {
+        "f6c3d28f1c2a9e1cbc09d42130c5d9a89cd46d24be97b61c7d194e6373450f02",
+    },
+    "assessment/_internal/_templates/boundary-master-prompt.md": {
+        "68c0794934381cb2b8995ec5fdb1055f7f69dc39554dcab0dab0ac8df79d0fe1",
+    },
+}
+
+PENTEST_SKILLS = ("pentest-drive", "pentest-pair", "kb-lookup")
 
 LANGUAGE_FILES = {
     "Python": ["requirements.txt", "pyproject.toml", "setup.py"],
@@ -21,203 +74,291 @@ LANGUAGE_FILES = {
 }
 
 ENTRYPOINT_CANDIDATES = [
-    "src/main.py",
-    "src/app.py",
-    "main.py",
-    "app.py",
-    "src/index.js",
-    "src/index.ts",
-    "index.js",
-    "index.ts",
-    "src/main.go",
-    "main.go",
-    "cmd/main.go",
-    "src/main.rs",
-    "src/lib.rs",
-    "src/Main.java",
-    "src/main/java/Main.java",
-    "src/Program.cs",
-    "Program.cs",
+    "src/main.py", "src/app.py", "main.py", "app.py",
+    "src/index.js", "src/index.ts", "index.js", "index.ts",
+    "src/main.go", "main.go", "cmd/main.go",
+    "src/main.rs", "src/lib.rs",
+    "src/Main.java", "src/main/java/Main.java",
+    "src/Program.cs", "Program.cs",
 ]
 
-DEFAULT_MODULE_DIRS = [
-    "config",
-    "src/config",
-    "src/core",
-    "src/data",
-    "src/monitor",
-    "src/servers",
-    "src/utils",
-]
-
-PITFALLS_TEMPLATE = """摘要：活跃坑位索引（完整 RCA 与历史快照见 `docs/qa/pitfalls_archive/`）。
-# Pitfalls
-## 写入规则
-
-- `pitfalls.md` 只保留会影响当前编码判断的 ACTIVE 卡片，不再保存长篇事故流水账。
-- Bugfix 回合优先更新同根因的现有 ACTIVE 卡片；只有新根因才新增卡片。
-- 同根因复发时，更新 `Last seen`、`Rule`、`Guardrail`、`Canonical detail`，不要再追加重复 section。
-- 完整 RCA 写入 `docs/qa/pitfalls_archive/YYYY-MM-DD[-suffix].md` 或对应 Sprint close 文档，再把路径回链到 ACTIVE 卡片。
-- ACTIVE 卡片必填字段：`Scope`、`Search keywords`、`Rule`、`Guardrail`、`Last seen`、`Canonical detail`、`Archive when`。
-- 严禁敏感信息：不要写账号/密码/cookie/token。
-
-## 活跃游标与归档规则
-
-- 主文件预算：总长度目标 `<= 250` 行；ACTIVE 卡片 `<= 10` 张。
-- 必须执行归档的触发条件：Sprint close、主文件超过 250 行、ACTIVE 卡片超过 10 张。
-
-## ACTIVE 卡片模板
-
-```markdown
-### ACTIVE YYYY-MM-DD <标题>
-- Scope: `path/to/file.py`
-- Search keywords: `keyword-a`, `keyword-b`
-- Rule: 未来编码必须守住的约束/不变量
-- Guardrail: `tests/...` 或 close gate
-- Last seen: `YYYY-MM-DD`
-- Canonical detail: `docs/qa/pitfalls_archive/YYYY-MM-DD[-suffix].md`
-- Archive when: 连续 2 个 Sprint close 未命中，且无新证据
-```
-
-## 活跃坑位索引
-
-（项目初始化，暂无活跃坑位。首次 bugfix 后在此新增 ACTIVE 卡片。）
-
-## 活跃坑位卡片
-
-（暂无。）
-"""
-
-PITFALLS_ARCHIVE_README = """# Pitfalls Archive
-
-完整 RCA（Root Cause Analysis）归档目录。
-
-## 命名规范
-
-`YYYY-MM-DD[-suffix].md`
-
-## 内容要求
-
-每份归档文档应包含：
-1. 事故概要
-2. 根因分析
-3. 修复措施
-4. 防回归（测试/门禁）
-5. 关联链接
-"""
-
-TEMPLATES = {
-    "README.md": """# {project_name}\n\n## 项目简介\n请在此补充项目目标与核心功能。\n\n## 检测到的上下文\n- 语言/技术栈：{languages}\n- 入口候选：{entrypoints}\n- 构建清单：{manifests}\n\n## 快速开始（建议）\n{quick_start_cn}\n\n## 文档入口\n- 规则与流程：`AGENTS.md`\n- 文档索引：`docs/README.md`\n- 进度游标：`docs/task/progress.md`\n- 活跃坑位：`docs/qa/pitfalls.md`\n\n## 注意事项\n- 不要提交密钥、Cookie 或日志文件。\n""",
-    "README.en.md": """# {project_name}\n\n## Overview\nDescribe the project goal and core functionality.\n\n## Detected Context\n- Languages/Stack: {languages}\n- Entry candidates: {entrypoints}\n- Manifests: {manifests}\n\n## Quick Start (suggested)\n{quick_start_en}\n\n## Docs Entry Points\n- Rules & workflow: `AGENTS.md`\n- Docs index: `docs/README.md`\n- Progress cursor: `docs/task/progress.md`\n- Active pitfalls: `docs/qa/pitfalls.md`\n\n## Notes\n- Do not commit secrets, cookies, or logs.\n""",
-    "AGENTS.md": """# Repository Guidelines\n\n本文件聚焦 AI/流程规则。项目概览与运行命令见 `README.md`；文档索引见 `docs/README.md`。\n\n## Project Context\n- Languages: {languages}\n- Entry candidates: {entrypoints}\n- Test commands (suggested): {test_commands}\n\n## Coding Style & Naming Conventions\n- 请补充本项目的语言/风格规范。\n\n## Testing Guidelines\n- 请补充测试框架与推荐命令。\n\n## Security & Configuration Tips\n- 不要提交密钥、Cookie、日志或本地配置。\n\n## workflows\n**Workflow Rules（规范化）**\n- 每轮结束前，更新 `docs/task/progress.md`。\n- 提交前确保 `docs/task/progress.md` 已更新并纳入提交。\n- 合并/提交前必须读取 `git status` 与相关 diff。\n- `src/` 新目录/新入口变更需同步更新 module map。\n- 每次会话结束后，如有必要补全 spec 架构与文档入口。\n- 当用户说 `continue`，直接从 `docs/task/progress.md` 的下一步动作开始执行。\n\n## 附加文档\n- `docs/README.md`\n- `docs/task/progress.md`\n- `docs/sprint/README.md`\n- `docs/spec/README.md`\n""",
-    "CLAUDE.md": """# CLAUDE\n\nSee AGENTS.md for repository rules, workflows, and AI constraints.\n""",
-    "docs/README.md": """# Docs Index\n\n## Reading Order\n1. docs/task/progress.md - 当前活跃热点\n2. docs/qa/pitfalls.md - 编码前避坑索引\n3. docs/sprint/README.md - Sprint 索引\n4. docs/spec/README.md - 合同索引\n\n## Core\n- docs/rules/PROJECT_RULES.md\n- docs/review/ai-workflow.md\n- docs/task/progress.md\n- docs/sprint/README.md\n\n## QA\n- docs/qa/pitfalls.md - 活跃坑位\n- docs/qa/pitfalls_archive/ - 完整 RCA 归档\n- docs/qa/tests_guideline.txt - 测试规范\n\n## Specs\n- docs/spec/README.md\n\n## Research\n- docs/research/README.md\n\n## Design\n- docs/design/README.md\n\n## Module Maps\n{module_maps}\n""",
-    "docs/task/progress.md": """# 任务进展记录\n\n更新时间：{date}\n\n## 当前热点\n- 待补充\n\n## Next Action\n- 待补充\n\n## 今日进展\n- 初始化 spec 架构\n\n## 明日计划\n- 待补充\n\n## 风险与阻塞\n- 待补充\n\n## 关联链接\n- README.md\n- docs/README.md\n""",
-    "docs/sprint/README.md": """# Sprint Index\n\n{sprint_files}\n""",
-    "docs/spec/README.md": """# Specs Index\n\nSpecs are historical references unless explicitly marked active.\n""",
-    "docs/design/README.md": """# Design Notes\n\nPlace architecture notes, diagrams, and state models here.\n""",
-    "docs/rules/PROJECT_RULES.md": """# 项目开发规则 (Project Development Rules)\n\n请在此补充本项目的强约束与规则。\n""",
-    "docs/review/ai-workflow.md": """# AI 工作流程\n\n请在此补充本项目的 AI 工作流程规范。\n""",
-    "docs/qa/tests_guideline.txt": """测试规范 (Testing Guidelines)\n\n请在此补充测试规范与推荐命令。\n""",
-    "docs/qa/pitfalls.md": PITFALLS_TEMPLATE,
-    "docs/qa/pitfalls_archive/README.md": PITFALLS_ARCHIVE_README,
-    "docs/task/archive/.gitkeep": "",
-    "docs/research/README.md": """# Research Index\n\nPlace research notes, evidence, and experiment logs here.\n""",
+DECLARED_TOKENS = {
+    "__PROJECT_NAME__",
+    "__PROJECT_SLUG__",
+    "__DATE__",
+    "__LANGUAGES__",
+    "__ENTRYPOINTS__",
+    "__MANIFESTS__",
+    "__QUICK_START__",
+    "__TEST_COMMANDS__",
+    "__PITFALLS_PATH__",
+    "__NAV_LINKS__",
+    "__DOC_LINKS__",
+    "__DOCS_INDEX_ITEMS__",
+    "__PROGRESS_LINKS__",
+    "__LEDGER_REPO__",
 }
 
-TEMPLATE_OVERRIDES = {
-    "AGENTS.md": "AGENTS.md",
-    "docs/rules/PROJECT_RULES.md": "PROJECT_RULES.md",
-    "docs/review/ai-workflow.md": "ai-workflow.md",
-    "docs/qa/tests_guideline.txt": "tests_guideline.txt",
-}
-
-RAW_TEMPLATE_KEYS = {
+TOKEN_RE = re.compile(r"__[A-Z][A-Z0-9_]+__")
+FENCE_RE = re.compile(r"```.*?```", re.S)
+MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
+DEPRECATED_LEGACY_FILES = (
     "docs/rules/PROJECT_RULES.md",
-    "docs/review/ai-workflow.md",
     "docs/qa/tests_guideline.txt",
-    "docs/qa/pitfalls.md",
-    "docs/qa/pitfalls_archive/README.md",
-    "docs/task/archive/.gitkeep",
-}
+    "assessment/_internal/_templates/hardgates-canon.md",
+)
 
-MODULE_MAP_TEMPLATE = """# Module Map: {module_path}\n\nPurpose\n- TBD\n\nInputs\n- TBD\n\nOutputs\n- TBD\n\nEntry Points\n{entrypoints}\n\nConstraints\n- TBD\n"""
+GITIGNORE_BEGIN = "# BEGIN managed-by-spec-arch-adapter"
+GITIGNORE_END = "# END managed-by-spec-arch-adapter"
+DOCS_INDEX_BEGIN = "<!-- BEGIN managed-by-spec-arch-adapter -->"
+DOCS_INDEX_END = "<!-- END managed-by-spec-arch-adapter -->"
+
+PENTEST_PHASE6_CHAPTERS = (
+    "assessment/00-overview.md",
+    "assessment/01-scope.md",
+    "assessment/02-methodology.md",
+    "assessment/03-findings.md",
+    "assessment/04-hardening-roadmap.md",
+    "assessment/05-runbook.md",
+    "assessment/06-appendix.md",
+)
 
 
-def ensure_dir(path):
-    os.makedirs(path, exist_ok=True)
+@dataclass(frozen=True)
+class FileSpec:
+    rel: str
+    template_rel: str | None  # relative to TEMPLATES_DIR; None for generated/merged-only
+    ownership: str  # "create-only" | "kit-managed" | "merged"
+    executable: bool = False
 
 
-def write_file(path, content, overwrite=False):
-    existed = os.path.exists(path)
-    if existed and not overwrite:
-        return "skipped"
-    ensure_dir(os.path.dirname(path) or ".")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
+def slugify(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return s or "project"
+
+
+def render_tokens(template: str, tokens: dict[str, str]) -> str:
+    """Single-pass replacement of declared __TOKEN__ placeholders only."""
+    return TOKEN_RE.sub(lambda m: tokens[m.group(0)] if m.group(0) in tokens else m.group(0), template)
+
+
+def is_within_root(root_real: str, target_path: str) -> bool:
+    """Ensure every existing ancestor of target_path resolves within root_real."""
+    cur = os.path.abspath(target_path)
+    root_norm = os.path.normpath(root_real)
+    # Walk up until we hit an existing path
+    probe = cur
+    while not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if os.path.islink(probe):
+        # A symlink itself must resolve inside root_real (or not be written through)
+        resolved = os.path.realpath(probe)
+    else:
+        resolved = os.path.realpath(probe)
+    return resolved == root_norm or resolved.startswith(root_norm + os.sep)
+
+
+def has_symlink_parent(root_abs: str, rel: str) -> bool:
+    """Return True if any parent directory component inside root is a symlink."""
+    parts = Path(rel).parts[:-1]
+    cur = root_abs
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def is_kit_owned_file(path: str, rel: str) -> bool:
+    if not os.path.isfile(path) or os.path.islink(path):
+        return False
+    raw = Path(path).read_bytes()
+    text = raw.decode("utf-8", errors="ignore")
+    if any(marker in text for marker in KIT_OWNERSHIP_MARKERS):
+        return True
+    digest = hashlib.sha256(raw).hexdigest()
+    return digest in KNOWN_LEGACY_DIGESTS.get(rel, set())
+
+
+def safe_write_file(
+    root_abs: str,
+    root_real: str,
+    rel: str,
+    content: str,
+    ownership: str,
+    update_managed: bool,
+    executable: bool,
+    errors: list[dict[str, Any]],
+    unmanaged_collisions: list[str],
+) -> str:
+    """Write a file honoring ownership, lexists, symlink-parent containment, and idempotency."""
+    target = os.path.join(root_abs, rel)
+    if has_symlink_parent(root_abs, rel) or not is_within_root(root_real, target):
+        errors.append({
+            "code": "SYMLINK_PARENT_ESCAPE",
+            "path": rel,
+            "detail": f"Refusing to write {rel}: parent directory is a symlink or escapes repo root.",
+        })
+        return "blocked"
+
+    if os.path.islink(target):
+        errors.append({
+            "code": "SYMLINK_TARGET_COLLISION",
+            "path": rel,
+            "detail": f"Refusing to write through symlink at {rel}.",
+        })
+        return "blocked"
+
+    existed = os.path.lexists(target)
+    if existed:
+        if ownership == "create-only":
+            return "skipped"
+        if ownership == "kit-managed":
+            if not update_managed:
+                return "skipped"
+            if not is_kit_owned_file(target, rel):
+                unmanaged_collisions.append(rel)
+                return "collision"
+            existing_text = Path(target).read_text(encoding="utf-8", errors="ignore")
+            if existing_text == content:
+                if executable and not os.access(target, os.X_OK):
+                    os.chmod(target, os.stat(target).st_mode | 0o111)
+                    return "updated"
+                return "unchanged"
+            Path(target).write_text(content, encoding="utf-8")
+            if executable:
+                os.chmod(target, 0o755)
+            return "updated"
+
+    os.makedirs(os.path.dirname(target) or root_abs, exist_ok=True)
+    Path(target).write_text(content, encoding="utf-8")
+    if executable:
+        os.chmod(target, 0o755)
+    return "created"
+
+
+def merge_json_stop_hook(
+    root_abs: str,
+    root_real: str,
+    rel: str,
+    desired_entry: dict[str, Any],
+    match_substring: str,
+    errors: list[dict[str, Any]],
+) -> str:
+    """Idempotently merge kit Stop hook entry into .claude/settings.json or .agents/hooks.json."""
+    target = os.path.join(root_abs, rel)
+    if has_symlink_parent(root_abs, rel) or not is_within_root(root_real, target):
+        errors.append({"code": "SYMLINK_PARENT_ESCAPE", "path": rel, "detail": f"Refusing to merge {rel}."})
+        return "blocked"
+    if os.path.islink(target):
+        errors.append({"code": "SYMLINK_TARGET_COLLISION", "path": rel, "detail": f"Refusing to merge symlink {rel}."})
+        return "blocked"
+
+    existed = os.path.lexists(target)
+    data: dict[str, Any] = {}
+    original_text = ""
+    if existed:
+        original_text = Path(target).read_text(encoding="utf-8", errors="ignore")
+        try:
+            parsed = json.loads(original_text) if original_text.strip() else {}
+            if not isinstance(parsed, dict):
+                errors.append({"code": "INVALID_SETTINGS_JSON", "path": rel, "detail": f"{rel} root is not a JSON object."})
+                return "blocked"
+            data = parsed
+        except json.JSONDecodeError as exc:
+            errors.append({"code": "INVALID_SETTINGS_JSON", "path": rel, "detail": f"{rel} invalid JSON: {exc}"})
+            return "blocked"
+
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        errors.append({"code": "INVALID_SETTINGS_JSON", "path": rel, "detail": f"{rel} hooks field is not an object."})
+        return "blocked"
+    stop_list = hooks.setdefault("Stop", [])
+    if not isinstance(stop_list, list):
+        errors.append({"code": "INVALID_SETTINGS_JSON", "path": rel, "detail": f"{rel} hooks.Stop is not a list."})
+        return "blocked"
+
+    replaced = False
+    for idx, entry in enumerate(stop_list):
+        if isinstance(entry, dict):
+            sub_hooks = entry.get("hooks", [])
+            if isinstance(sub_hooks, list) and any(
+                isinstance(h, dict) and match_substring in str(h.get("command", ""))
+                for h in sub_hooks
+            ):
+                stop_list[idx] = desired_entry
+                replaced = True
+                break
+    if not replaced:
+        stop_list.append(desired_entry)
+
+    new_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if existed and new_text == original_text:
+        return "unchanged"
+    os.makedirs(os.path.dirname(target) or root_abs, exist_ok=True)
+    Path(target).write_text(new_text, encoding="utf-8")
     return "updated" if existed else "created"
 
 
-def apply_template_overrides():
-    for key, filename in TEMPLATE_OVERRIDES.items():
-        path = os.path.join(SKILL_DIR, "templates", filename)
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                TEMPLATES[key] = f.read()
+def merge_managed_block(
+    root_abs: str,
+    root_real: str,
+    rel: str,
+    begin_marker: str,
+    end_marker: str,
+    block_body: str,
+    default_full_content: str,
+    errors: list[dict[str, Any]],
+) -> str:
+    """Idempotently create or update a marker-bounded block while preserving user text outside it."""
+    target = os.path.join(root_abs, rel)
+    if has_symlink_parent(root_abs, rel) or not is_within_root(root_real, target):
+        errors.append({"code": "SYMLINK_PARENT_ESCAPE", "path": rel, "detail": f"Refusing to merge {rel}."})
+        return "blocked"
+    if os.path.islink(target):
+        errors.append({"code": "SYMLINK_TARGET_COLLISION", "path": rel, "detail": f"Refusing to merge symlink {rel}."})
+        return "blocked"
+
+    managed_section = f"{begin_marker}\n{block_body.rstrip()}\n{end_marker}"
+    existed = os.path.lexists(target)
+    if not existed:
+        os.makedirs(os.path.dirname(target) or root_abs, exist_ok=True)
+        Path(target).write_text(default_full_content, encoding="utf-8")
+        return "created"
+
+    original = Path(target).read_text(encoding="utf-8", errors="ignore")
+    if begin_marker in original and end_marker in original:
+        pattern = re.compile(re.escape(begin_marker) + r".*?" + re.escape(end_marker), re.S)
+        new_text = pattern.sub(lambda _m: managed_section, original, count=1)
+    else:
+        sep = "\n\n" if original and not original.endswith("\n\n") else ""
+        if original and not original.endswith("\n"):
+            sep = "\n\n"
+        elif original.endswith("\n") and not original.endswith("\n\n"):
+            sep = "\n"
+        new_text = original + sep + managed_section + "\n"
+
+    if new_text == original:
+        return "unchanged"
+    Path(target).write_text(new_text, encoding="utf-8")
+    return "updated"
 
 
-def render_template(rel, template, context):
-    if rel in RAW_TEMPLATE_KEYS:
-        return template
-    return template.format(**context)
-
-
-def load_pentest_templates():
-    """Load every file under templates/pentest/ keyed by repo-relative path.
-
-    The directory layout mirrors the target repo, so each file's relative path
-    is exactly where it should be written. This keeps the pentest shell
-    declarative: drop a file in templates/pentest/<path> and it gets scaffolded.
-    """
-    base = os.path.join(SKILL_DIR, "templates", "pentest")
-    templates = {}
-    if not os.path.isdir(base):
-        return templates
-    for dirpath, _dirs, files in os.walk(base):
-        for name in files:
-            abs_path = os.path.join(dirpath, name)
-            rel = os.path.relpath(abs_path, base).replace(os.sep, "/")
-            with open(abs_path, "r", encoding="utf-8") as f:
-                templates[rel] = f.read()
-    return templates
-
-
-def render_pentest_template(content, project_name, date):
-    """Render a pentest template via targeted token replacement.
-
-    Uses __PROJECT_NAME__ / __DATE__ tokens (never str.format) so markdown
-    tables, code fences, shell variables and literal braces in templates cannot
-    break rendering.
-    """
-    return content.replace("__PROJECT_NAME__", project_name).replace("__DATE__", date)
-
-
-def _glob_in_root(root, pattern):
-    results = []
+def _glob_in_root(root: str, pattern: str) -> list[str]:
     if "*" not in pattern:
-        candidate = os.path.join(root, pattern)
-        if os.path.exists(candidate):
-            results.append(pattern)
-        return results
-    for name in os.listdir(root):
-        if fnmatch.fnmatch(name, pattern):
-            results.append(name)
-    return results
+        return [pattern] if os.path.lexists(os.path.join(root, pattern)) else []
+    try:
+        return [name for name in os.listdir(root) if fnmatch.fnmatch(name, pattern)]
+    except OSError:
+        return []
 
 
-def detect_languages(root):
-    languages = []
-    manifests = []
+def detect_languages(root: str) -> tuple[list[str], list[str]]:
+    languages: list[str] = []
+    manifests: list[str] = []
     for lang, patterns in LANGUAGE_FILES.items():
         for pattern in patterns:
             hits = _glob_in_root(root, pattern)
@@ -228,494 +369,846 @@ def detect_languages(root):
     return sorted(set(languages)), sorted(set(manifests))
 
 
-def detect_entrypoints(root):
-    entrypoints = []
-    for rel in ENTRYPOINT_CANDIDATES:
-        if os.path.exists(os.path.join(root, rel)):
-            entrypoints.append(rel)
-    return entrypoints
+def detect_entrypoints(root: str) -> list[str]:
+    return [rel for rel in ENTRYPOINT_CANDIDATES if os.path.isfile(os.path.join(root, rel))]
 
 
-def parse_package_json(root):
+def parse_package_json(root: str) -> dict[str, Any]:
     path = os.path.join(root, "package.json")
-    if not os.path.exists(path):
+    if not os.path.isfile(path):
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def detect_project_name(root, default_name):
-    pyproject = os.path.join(root, "pyproject.toml")
-    if os.path.exists(pyproject):
-        try:
-            text = open(pyproject, "r", encoding="utf-8").read()
-            match = re.search(r"\bname\s*=\s*\"([^\"]+)\"", text)
-            if match:
-                return match.group(1)
-        except Exception:
-            pass
-
-    cargo = os.path.join(root, "Cargo.toml")
-    if os.path.exists(cargo):
-        try:
-            text = open(cargo, "r", encoding="utf-8").read()
-            match = re.search(r"\bname\s*=\s*\"([^\"]+)\"", text)
-            if match:
-                return match.group(1)
-        except Exception:
-            pass
-
-    go_mod = os.path.join(root, "go.mod")
-    if os.path.exists(go_mod):
-        try:
-            text = open(go_mod, "r", encoding="utf-8").read()
-            match = re.search(r"^module\s+(.+)$", text, flags=re.MULTILINE)
-            if match:
-                return match.group(1).strip()
-        except Exception:
-            pass
-
+def detect_project_name(root: str, default_name: str) -> str:
+    for fname, rx in (
+        ("pyproject.toml", r'\bname\s*=\s*"([^"]+)"'),
+        ("Cargo.toml", r'\bname\s*=\s*"([^"]+)"'),
+        ("go.mod", r"^module\s+(.+)$"),
+    ):
+        p = os.path.join(root, fname)
+        if os.path.isfile(p):
+            try:
+                m = re.search(rx, Path(p).read_text(encoding="utf-8", errors="ignore"), flags=re.M)
+                if m:
+                    return m.group(1).strip()
+            except Exception:
+                pass
     pkg = parse_package_json(root)
     if pkg.get("name"):
         return str(pkg["name"])
-
     return default_name
 
 
-def format_list(items, empty="TBD"):
-    return ", ".join(items) if items else empty
-
-
-def has_pytest(root):
+def has_pytest(root: str) -> bool:
     for name in ("requirements.txt", "pyproject.toml"):
-        path = os.path.join(root, name)
-        if not os.path.exists(path):
-            continue
-        try:
-            text = open(path, "r", encoding="utf-8").read().lower()
-        except Exception:
-            continue
-        if "pytest" in text:
+        p = os.path.join(root, name)
+        if os.path.isfile(p) and "pytest" in Path(p).read_text(encoding="utf-8", errors="ignore").lower():
             return True
     return False
 
 
-def build_quickstart(languages, entrypoints, pkg_json):
-    lines_cn = []
-    lines_en = []
+def build_quickstart(languages: list[str], entrypoints: list[str], pkg_json: dict[str, Any]) -> str:
+    lines: list[str] = []
     entry = entrypoints[0] if entrypoints else None
-
     if "Python" in languages:
-        lines_cn.append("- Python: `python3 -m venv myvenv && source myvenv/bin/activate`")
+        lines.append("- Python: `python3 -m venv .venv && source .venv/bin/activate`")
         if entry:
-            lines_cn.append(f"- Python: `python {entry}`")
-        lines_en.append("- Python: `python3 -m venv myvenv && source myvenv/bin/activate`")
-        if entry:
-            lines_en.append(f"- Python: `python {entry}`")
-
+            lines.append(f"- Run: `python3 {entry}`")
     if "Node" in languages:
         scripts = pkg_json.get("scripts", {}) if isinstance(pkg_json, dict) else {}
         if "start" in scripts:
-            lines_cn.append("- Node: `npm install && npm run start`")
-            lines_en.append("- Node: `npm install && npm run start`")
+            lines.append("- Node: `npm install && npm run start`")
         elif entry:
-            lines_cn.append(f"- Node: `node {entry}`")
-            lines_en.append(f"- Node: `node {entry}`")
+            lines.append(f"- Node: `node {entry}`")
         else:
-            lines_cn.append("- Node: `npm install` 后补充启动命令")
-            lines_en.append("- Node: run `npm install`, then add start command")
-
+            lines.append("- Node: `npm install`")
     if "Go" in languages:
-        lines_cn.append("- Go: `go run ./...`")
-        lines_en.append("- Go: `go run ./...`")
-
+        lines.append("- Go: `go run ./...`")
     if "Rust" in languages:
-        lines_cn.append("- Rust: `cargo run`")
-        lines_en.append("- Rust: `cargo run`")
-
+        lines.append("- Rust: `cargo run`")
     if "Java" in languages:
-        lines_cn.append("- Java: `mvn -q test` 或 `gradle test`")
-        lines_en.append("- Java: `mvn -q test` or `gradle test`")
-
+        lines.append("- Java: `mvn -q test` / `gradle test`")
     if ".NET" in languages:
-        lines_cn.append("- .NET: `dotnet run`")
-        lines_en.append("- .NET: `dotnet run`")
-
+        lines.append("- .NET: `dotnet run`")
     if "Ruby" in languages:
-        lines_cn.append("- Ruby: `bundle exec ruby <entry>` 或 `bundle exec rspec`")
-        lines_en.append("- Ruby: `bundle exec ruby <entry>` or `bundle exec rspec`")
-
+        lines.append("- Ruby: `bundle exec rspec`")
     if "PHP" in languages:
-        lines_cn.append("- PHP: `composer install` 后补充入口")
-        lines_en.append("- PHP: run `composer install`, then add entry")
-
+        lines.append("- PHP: `composer install`")
     if "Swift" in languages:
-        lines_cn.append("- Swift: `swift run`")
-        lines_en.append("- Swift: `swift run`")
-
-    if not lines_cn:
-        lines_cn.append("- 待补充")
-    if not lines_en:
-        lines_en.append("- TBD")
-
-    return "\n".join(lines_cn), "\n".join(lines_en)
+        lines.append("- Swift: `swift run`")
+    return "\n".join(lines) if lines else "- Add build and run commands here."
 
 
-def build_test_commands(languages, pkg_json, root):
-    lines_cn = []
-    lines_en = []
-
+def build_test_commands(languages: list[str], pkg_json: dict[str, Any], root: str) -> str:
+    cmds: list[str] = []
     if "Python" in languages:
-        if has_pytest(root):
-            lines_cn.append("pytest")
-            lines_en.append("pytest")
-        else:
-            lines_cn.append("pytest (如已配置)")
-            lines_en.append("pytest (if configured)")
-
+        cmds.append("pytest" if has_pytest(root) else "python3 -m unittest discover -s tests -v")
     if "Node" in languages:
         scripts = pkg_json.get("scripts", {}) if isinstance(pkg_json, dict) else {}
-        if "test" in scripts:
-            lines_cn.append("npm test")
-            lines_en.append("npm test")
-        else:
-            lines_cn.append("npm run test (如已配置)")
-            lines_en.append("npm run test (if configured)")
-
+        cmds.append("npm test" if "test" in scripts else "npm run test")
     if "Go" in languages:
-        lines_cn.append("go test ./...")
-        lines_en.append("go test ./...")
-
+        cmds.append("go test ./...")
     if "Rust" in languages:
-        lines_cn.append("cargo test")
-        lines_en.append("cargo test")
-
+        cmds.append("cargo test")
     if "Java" in languages:
-        lines_cn.append("mvn -q test 或 gradle test")
-        lines_en.append("mvn -q test or gradle test")
-
+        cmds.append("mvn -q test")
     if ".NET" in languages:
-        lines_cn.append("dotnet test")
-        lines_en.append("dotnet test")
-
+        cmds.append("dotnet test")
     if "Ruby" in languages:
-        lines_cn.append("bundle exec rspec")
-        lines_en.append("bundle exec rspec")
-
+        cmds.append("bundle exec rspec")
     if "PHP" in languages:
-        lines_cn.append("composer test 或 phpunit")
-        lines_en.append("composer test or phpunit")
-
+        cmds.append("composer test")
     if "Swift" in languages:
-        lines_cn.append("swift test")
-        lines_en.append("swift test")
-
-    if not lines_cn:
-        lines_cn.append("待补充")
-    if not lines_en:
-        lines_en.append("TBD")
-
-    return " / ".join(lines_cn), " / ".join(lines_en)
+        cmds.append("swift test")
+    return " / ".join(cmds) if cmds else "TBD"
 
 
-def find_module_entrypoints(module_dir):
-    exts = (".py", ".ts", ".js", ".go", ".rs", ".java", ".cs", ".rb", ".php", ".swift")
-    entrypoints = []
-    try:
-        for name in os.listdir(module_dir):
-            if name.endswith(exts) and not name.startswith("_"):
-                entrypoints.append(name)
-    except FileNotFoundError:
-        return []
-    return entrypoints[:5]
-
-
-def render_module_maps(root):
-    lines = []
-    for module_dir in DEFAULT_MODULE_DIRS:
-        abs_dir = os.path.join(root, module_dir)
-        if not os.path.isdir(abs_dir):
-            continue
-        lines.append(f"- {module_dir}/README.md")
-    return "\n".join(lines) if lines else "- TBD"
-
-
-def detect_sprint_files(root):
+def detect_sprint_files(root: str) -> list[str]:
     sprint_dir = os.path.join(root, "docs", "sprint")
     if not os.path.isdir(sprint_dir):
         return []
-    names = []
-    for name in sorted(os.listdir(sprint_dir)):
-        if name.startswith("sprint") and name.endswith(".md"):
-            names.append(f"docs/sprint/{name}")
-    return names
+    return [
+        f"docs/sprint/{name}"
+        for name in sorted(os.listdir(sprint_dir))
+        if name.startswith("sprint") and name.endswith(".md")
+    ]
 
 
-def _run_pentest(root, project_name, date, args):
-    """Scaffold an authorized-security-acceptance dossier shell.
+def detect_existing_pitfalls(root: str) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Enforce single-cursor pitfalls policy across docs/task/, docs/qa/, and root."""
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    task_p = os.path.isfile(os.path.join(root, "docs/task/pitfalls.md"))
+    qa_p = os.path.isfile(os.path.join(root, "docs/qa/pitfalls.md"))
+    root_p = os.path.isfile(os.path.join(root, "pitfalls.md"))
 
-    Writes every file under templates/pentest/ (layout mirrors the target repo)
-    applying __PROJECT_NAME__ / __DATE__ token replacement. Honors --mode
-    (audit reports missing without writing) and --update-existing just like the
-    software-dev path. Returns None (prints its own summary / JSON).
-    """
-    templates = load_pentest_templates()
-    created = []
-    skipped = []
-    missing = []
-    for rel in sorted(templates):
-        path = os.path.join(root, rel)
-        exists = os.path.exists(path)
-        if exists and not args.update_existing:
-            skipped.append(rel)
-            continue
-        if not exists:
-            missing.append(rel)
-        if args.mode == "write":
-            content = render_pentest_template(templates[rel], project_name, date)
-            result = write_file(path, content, overwrite=args.update_existing)
-            if result in ("created", "updated"):
-                created.append(rel)
-    summary = {
-        "root": root,
-        "mode": args.mode,
-        "profile": args.profile,
-        "missing": missing,
-        "created": created,
-        "skipped": skipped,
-        "module_maps": [],
-    }
-    if args.print_json:
-        print(json.dumps(summary, ensure_ascii=True, indent=2))
-    else:
-        print("Spec architecture summary")
-        print(f"root: {root}")
-        print(f"mode: {args.mode}")
-        print(f"profile: {args.profile}")
-        print(f"missing: {len(missing)}")
-        print(f"created: {len(created)}")
-        print(f"skipped: {len(skipped)}")
-        print("module_maps: 0")
+    if task_p and qa_p:
+        errors.append({
+            "code": "DUAL_PITFALLS_CONFLICT",
+            "detail": "Both docs/task/pitfalls.md and docs/qa/pitfalls.md exist; consolidate into one active pitfalls file.",
+        })
+        return "docs/task/pitfalls.md", errors, warnings
+    if qa_p:
+        warnings.append({
+            "code": "LEGACY_QA_PITFALLS_PRESERVED",
+            "path": "docs/qa/pitfalls.md",
+            "detail": "Preserving existing legacy docs/qa/pitfalls.md (no duplicate docs/task/pitfalls.md created).",
+        })
+        return "docs/qa/pitfalls.md", errors, warnings
+    if root_p and not task_p:
+        warnings.append({
+            "code": "LEGACY_ROOT_PITFALLS_PRESERVED",
+            "path": "pitfalls.md",
+            "detail": "Preserving existing root pitfalls.md (no duplicate docs/task/pitfalls.md created).",
+        })
+        return "pitfalls.md", errors, warnings
+    return "docs/task/pitfalls.md", errors, warnings
 
 
-def _ensure_valid_symlink(link, target, label):
-    """Create symlink, repairing broken symlinks while never overwriting real files."""
+def ensure_valid_symlink(
+    link: str,
+    target: str,
+    label: str,
+    relink_wrong_target: bool,
+    links_log: list[dict[str, str]],
+) -> None:
+    """Create or repair symlink without ever clobbering a real non-symlink file/dir."""
     if os.path.islink(link):
         if os.path.exists(link) and os.path.realpath(link) == os.path.realpath(target):
+            links_log.append({"path": label, "target": target, "status": "ok"})
             return
         if not os.path.exists(link):
             os.unlink(link)
             os.symlink(target, link)
-            print(f"  repaired broken symlink {label} -> {target}")
+            links_log.append({"path": label, "target": target, "status": "repaired_broken"})
             return
+        if relink_wrong_target:
+            os.unlink(link)
+            os.symlink(target, link)
+            links_log.append({"path": label, "target": target, "status": "relinked"})
+            return
+        links_log.append({"path": label, "target": os.readlink(link), "status": "kept_existing_link"})
         return
-    if os.path.exists(link):
+    if os.path.lexists(link):
+        links_log.append({"path": label, "target": target, "status": "kept_real_file"})
         return
+    os.makedirs(os.path.dirname(link), exist_ok=True)
     os.symlink(target, link)
-    print(f"  linked {label} -> {target}")
+    links_log.append({"path": label, "target": target, "status": "created"})
 
 
-def _link_proxy_guide(root):
-    """docs/proxy-guide.md → ~/project/family_network/docs/proxy-guide.md
-    全项目共享代理指南(端口规则 / 实例注册表 / 创建 SOP),单一来源,防各项目内容漂移。
-    全局源不存在或已有实文件时跳过；若存在断链则自动修复。"""
-    target = os.path.expanduser("~/project/family_network/docs/proxy-guide.md")
-    if not os.path.exists(target):
-        return
-    docs_dir = os.path.join(root, "docs")
-    ensure_dir(docs_dir)
-    link = os.path.join(docs_dir, "proxy-guide.md")
-    _ensure_valid_symlink(link, target, "docs/proxy-guide.md")
+def mount_pentest_skills(
+    root: str,
+    mode: str,
+    links_log: list[dict[str, str]],
+) -> tuple[list[str], list[str]]:
+    """Mount 3 repo-local pentest skills (symlink .claude/skills + managed copy .agents/skills)."""
+    pentest_src = os.path.join(KIT_ROOT, "skills-pentest")
+    mounted: list[str] = []
+    unmounted: list[str] = []
 
-
-def _link_ptes_runbook(root, runbook_path=None):
-    """Auto-mount docs/ptes-runbook.md symlink for pentest profile."""
-    target = os.path.expanduser(
-        runbook_path or "~/project/obsidian/20-Topics/兵器库-主流程runbook-PTES对齐.md"
-    )
-    if not os.path.exists(target):
-        print(f"  WARN: vault runbook not found at {target}; mount docs/ptes-runbook.md manually.")
-        return
-    docs_dir = os.path.join(root, "docs")
-    ensure_dir(docs_dir)
-    link = os.path.join(docs_dir, "ptes-runbook.md")
-    _ensure_valid_symlink(link, target, "docs/ptes-runbook.md")
-
-
-def _mount_pentest_skills(root):
-    """Mount repo-local heavy pentest skills: symlink in .claude/skills (CC) + managed copy in .agents/skills (agy + Codex)."""
-    import shutil
-
-    kit_root = os.path.abspath(os.path.join(SKILL_DIR, "..", ".."))
-    pentest_src = os.path.join(kit_root, "skills-pentest")
-    if not os.path.isdir(pentest_src):
-        return
-    marker = ".managed-by-ai-workflow-kit"
-    for sk in ("pentest-drive", "pentest-pair", "kb-lookup"):
+    for sk in PENTEST_SKILLS:
         src = os.path.join(pentest_src, sk)
         if not os.path.isdir(src):
+            unmounted.append(sk)
             continue
-        # Claude Code follows repo-local symlinks
-        cc_dir = os.path.join(root, ".claude", "skills")
-        ensure_dir(cc_dir)
-        _ensure_valid_symlink(os.path.join(cc_dir, sk), src, f".claude/skills/{sk}")
-        # Antigravity (agy) enforces workspace boundary on .agents/skills -> use managed copy
-        ag_dir = os.path.join(root, ".agents", "skills")
-        ensure_dir(ag_dir)
-        ag_dst = os.path.join(ag_dir, sk)
-        if os.path.islink(ag_dst):
-            os.unlink(ag_dst)
-            shutil.copytree(src, ag_dst)
-            with open(os.path.join(ag_dst, marker), "w", encoding="utf-8") as mf:
-                mf.write(os.path.realpath(src) + "\n")
-        elif not os.path.exists(ag_dst):
-            shutil.copytree(src, ag_dst)
-            with open(os.path.join(ag_dst, marker), "w", encoding="utf-8") as mf:
-                mf.write(os.path.realpath(src) + "\n")
-        elif os.path.isfile(os.path.join(ag_dst, marker)):
-            shutil.rmtree(ag_dst)
-            shutil.copytree(src, ag_dst)
-            with open(os.path.join(ag_dst, marker), "w", encoding="utf-8") as mf:
-                mf.write(os.path.realpath(src) + "\n")
+        cc_dst = os.path.join(root, ".claude", "skills", sk)
+        ag_dst = os.path.join(root, ".agents", "skills", sk)
+        if mode == "write":
+            ensure_valid_symlink(cc_dst, src, f".claude/skills/{sk}", relink_wrong_target=True, links_log=links_log)
+            os.makedirs(os.path.dirname(ag_dst), exist_ok=True)
+            if os.path.islink(ag_dst):
+                os.unlink(ag_dst)
+                shutil.copytree(src, ag_dst)
+                Path(ag_dst, MANAGED_SKILL_MARKER).write_text(os.path.realpath(src) + "\n", encoding="utf-8")
+            elif not os.path.lexists(ag_dst):
+                shutil.copytree(src, ag_dst)
+                Path(ag_dst, MANAGED_SKILL_MARKER).write_text(os.path.realpath(src) + "\n", encoding="utf-8")
+            elif os.path.isfile(os.path.join(ag_dst, MANAGED_SKILL_MARKER)):
+                shutil.rmtree(ag_dst)
+                shutil.copytree(src, ag_dst)
+                Path(ag_dst, MANAGED_SKILL_MARKER).write_text(os.path.realpath(src) + "\n", encoding="utf-8")
+            mounted.append(sk)
+        else:
+            cc_ok = os.path.isfile(os.path.join(cc_dst, "SKILL.md"))
+            ag_ok = os.path.isfile(os.path.join(ag_dst, "SKILL.md"))
+            if cc_ok and ag_ok:
+                mounted.append(sk)
+            else:
+                unmounted.append(sk)
+    return mounted, unmounted
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Spec architecture audit/bootstrap")
-    parser.add_argument("--root", default=os.getcwd(), help="repo root")
+def build_profile_specs(args: argparse.Namespace, root: str, pitfalls_rel: str) -> list[FileSpec]:
+    """Single source-of-truth inventory shared by --mode audit and --mode write."""
+    if args.profile == "impl-only":
+        return [
+            FileSpec("AGENTS.md", "software/AGENTS.impl-only.md", "create-only"),
+            FileSpec("CLAUDE.md", "software/CLAUDE.md", "create-only"),
+            FileSpec("README.md", "software/README.md", "create-only"),
+        ]
+
+    if args.profile == "minimal":
+        specs = [
+            FileSpec("AGENTS.md", "software/AGENTS.md", "create-only"),
+            FileSpec("CLAUDE.md", "software/CLAUDE.md", "create-only"),
+            FileSpec("README.md", "software/README.md", "create-only"),
+            FileSpec("docs/task/progress.md", "software/docs/task/progress.md", "create-only"),
+        ]
+        if args.with_workflow_doc:
+            specs.append(FileSpec("docs/review/ai-workflow.md", "optional/ai-workflow.md", "create-only"))
+        return specs
+
+    if args.profile == "full":
+        specs = [
+            FileSpec("AGENTS.md", "software/AGENTS.md", "create-only"),
+            FileSpec("CLAUDE.md", "software/CLAUDE.md", "create-only"),
+            FileSpec("README.md", "software/README.md", "create-only"),
+            FileSpec("docs/README.md", "software/docs/README.md", "merged"),
+            FileSpec("docs/task/progress.md", "software/docs/task/progress.md", "create-only"),
+            FileSpec(pitfalls_rel, "software/docs/task/pitfalls.md", "create-only"),
+        ]
+        if args.with_workflow_doc:
+            specs.append(FileSpec("docs/review/ai-workflow.md", "optional/ai-workflow.md", "create-only"))
+        sprints = detect_sprint_files(root)
+        if args.with_sprint_index or sprints:
+            specs.append(FileSpec("docs/sprint/README.md", None, "merged"))
+        return specs
+
+    # Pentest profile: explicit declarative manifest
+    specs = [
+        FileSpec("AGENTS.md", "pentest/AGENTS.md", "create-only"),
+        FileSpec("CLAUDE.md", "pentest/CLAUDE.md", "create-only"),
+        FileSpec("docs/task/progress.md", "pentest/docs/task/progress.md", "create-only"),
+        FileSpec("assessment/00-overview.md", "pentest/assessment/00-overview.md", "create-only"),
+        FileSpec("assessment/01-scope.md", "pentest/assessment/01-scope.md", "create-only"),
+        FileSpec("assessment/03-findings.md", "pentest/assessment/03-findings.md", "create-only"),
+        FileSpec("assessment/_internal/index-process.md", "pentest/assessment/_internal/index-process.md", "create-only"),
+        FileSpec("assessment/_internal/ops-assets.md", "pentest/assessment/_internal/ops-assets.md", "create-only"),
+        FileSpec("assessment/_internal/attack-route.md", "pentest/assessment/_internal/attack-route.md", "create-only"),
+        FileSpec("assessment/_internal/master-verdicts.md", "pentest/assessment/_internal/master-verdicts.md", "create-only"),
+        FileSpec("assessment/_internal/_templates/blocked-evidence.md", "pentest/assessment/_internal/_templates/blocked-evidence.md", "kit-managed"),
+        FileSpec("assessment/_internal/_templates/skeptic-prompt.md", "pentest/assessment/_internal/_templates/skeptic-prompt.md", "kit-managed"),
+        FileSpec("assessment/_internal/_templates/redgate-prompt.md", "pentest/assessment/_internal/_templates/redgate-prompt.md", "kit-managed"),
+        FileSpec("assessment/_internal/_templates/boundary-master-prompt.md", "pentest/assessment/_internal/_templates/boundary-master-prompt.md", "kit-managed"),
+        FileSpec("data/index.md", "pentest/data/index.md", "create-only"),
+        FileSpec("data/derived/ledger.md", "pentest/data/derived/ledger.md", "create-only"),
+        FileSpec("data/derived/known-pool.md", "pentest/data/derived/known-pool.md", "create-only"),
+        FileSpec("data/raw/.gitkeep", "pentest/data/raw/.gitkeep", "create-only"),
+        FileSpec("data/findings/.gitkeep", "pentest/data/findings/.gitkeep", "create-only"),
+        FileSpec("data/pii/.gitkeep", "pentest/data/pii/.gitkeep", "create-only"),
+        FileSpec(".claude/hooks/h-gates-stop.py", "pentest/.claude/hooks/h-gates-stop.py", "kit-managed", executable=True),
+        FileSpec(".claude/hooks/h-gates-stop.sh", "pentest/.claude/hooks/h-gates-stop.sh", "kit-managed", executable=True),
+        FileSpec(".claude/hooks/h-gates-config.json", "pentest/.claude/hooks/h-gates-config.json", "kit-managed"),
+        FileSpec(".claude/settings.json", "pentest/.claude/settings.json", "merged"),
+        FileSpec(".agents/hooks.json", "pentest/.agents/hooks.json", "merged"),
+    ]
+    if args.with_full_report or args.check_complete:
+        for ch in PENTEST_PHASE6_CHAPTERS:
+            if ch in ("assessment/00-overview.md", "assessment/01-scope.md", "assessment/03-findings.md"):
+                continue
+            specs.append(FileSpec(ch, f"pentest_report/{ch}", "create-only"))
+    return specs
+
+
+def strip_fences_and_quotes(text: str) -> str:
+    no_fences = FENCE_RE.sub("", text)
+    return "\n".join(line for line in no_fences.splitlines() if not line.lstrip().startswith(">"))
+
+
+def audit_markdown_health(root: str, args: argparse.Namespace) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Scan generated/project markdown docs for broken local links, unexpanded tokens, cursor bloat, and legacy files."""
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    md_files: list[Path] = []
+    root_p = Path(root)
+    for name in ("AGENTS.md", "CLAUDE.md", "README.md"):
+        fp = root_p / name
+        if fp.is_file():
+            md_files.append(fp)
+    for sub in ("docs", "assessment"):
+        sd = root_p / sub
+        if sd.is_dir():
+            for fp in sorted(sd.rglob("*.md")):
+                if fp.is_symlink():
+                    # Check broken symlink directly; do not audit external vault files
+                    if not fp.exists():
+                        errors.append({"code": "BROKEN_SYMLINK", "path": str(fp.relative_to(root_p)), "target": os.readlink(fp)})
+                    continue
+                if "_templates" in fp.parts:
+                    continue
+                md_files.append(fp)
+
+    # Check broken symlinks across root/docs/.claude/.agents
+    for check_dir in (root_p / "docs", root_p / ".claude" / "skills", root_p / ".agents" / "skills"):
+        if not check_dir.is_dir():
+            continue
+        for entry in sorted(check_dir.iterdir()):
+            if entry.is_symlink() and not entry.exists():
+                rel = str(entry.relative_to(root_p))
+                if not any(e.get("code") == "BROKEN_SYMLINK" and e.get("path") == rel for e in errors):
+                    errors.append({"code": "BROKEN_SYMLINK", "path": rel, "target": os.readlink(entry)})
+
+    for fp in md_files:
+        rel = fp.relative_to(root_p).as_posix()
+        raw = fp.read_text(encoding="utf-8", errors="ignore")
+        body = FENCE_RE.sub("", raw)
+
+        # 1. Unexpanded declared tokens
+        for tok in sorted(set(TOKEN_RE.findall(body))):
+            if tok in DECLARED_TOKENS:
+                errors.append({"code": "UNEXPANDED_TOKEN", "path": rel, "token": tok})
+
+        # 2. Local markdown links [label](target)
+        for m in MD_LINK_RE.finditer(body):
+            raw_link = m.group(1).strip()
+            if not raw_link or raw_link.startswith(("#", "http://", "https://", "mailto:", "file://")):
+                continue
+            target_part = raw_link.split("#", 1)[0].strip()
+            if not target_part or "<" in target_part or "*" in target_part:
+                continue
+            resolved = (fp.parent / target_part).resolve()
+            # Also check lexists on un-resolved path to distinguish broken symlink vs missing file
+            raw_target = os.path.normpath(os.path.join(str(fp.parent), target_part))
+            if not os.path.exists(raw_target):
+                if os.path.islink(raw_target):
+                    errors.append({"code": "BROKEN_SYMLINK_LINK", "path": rel, "link": raw_link})
+                else:
+                    errors.append({"code": "BROKEN_LOCAL_LINK", "path": rel, "link": raw_link})
+
+    # Cursor bloat warnings (never hard errors)
+    progress = root_p / "docs/task/progress.md"
+    if progress.is_file():
+        plines = len(progress.read_text(encoding="utf-8", errors="ignore").splitlines())
+        limit = 150 if args.profile == "pentest" else 100
+        if plines > limit:
+            warnings.append({"code": "PROGRESS_CURSOR_BLOAT", "path": "docs/task/progress.md", "lines": plines, "limit": limit})
+
+    for prel in ("docs/task/pitfalls.md", "docs/qa/pitfalls.md", "pitfalls.md"):
+        pf = root_p / prel
+        if pf.is_file():
+            lines = len(pf.read_text(encoding="utf-8", errors="ignore").splitlines())
+            if lines > 250:
+                warnings.append({"code": "PITFALLS_OVER_250_LINES", "path": prel, "lines": lines})
+
+    for legacy in DEPRECATED_LEGACY_FILES:
+        if (root_p / legacy).is_file():
+            warnings.append({"code": "DEPRECATED_LEGACY_DOC", "path": legacy})
+
+    return errors, warnings
+
+
+def audit_pentest_phase6_complete(root: str) -> list[dict[str, Any]]:
+    """Phase-6 deliverable gate: substantive sections, scoped placeholder rejection, and h-gates check."""
+    errors: list[dict[str, Any]] = []
+    root_p = Path(root)
+    placeholder_tokens = ("<待填", "<PROJECT_CAGE_PORT>", "____", "[PENDING OWNER CONSENT]", "<!-- SCAFFOLD_STATE: UNINITIALIZED -->")
+
+    for rel in PENTEST_PHASE6_CHAPTERS:
+        fp = root_p / rel
+        if not fp.is_file():
+            errors.append({"code": "PHASE6_MISSING_CHAPTER", "path": rel})
+            continue
+        raw = fp.read_text(encoding="utf-8", errors="ignore")
+        if not raw.strip():
+            errors.append({"code": "PHASE6_EMPTY_CHAPTER", "path": rel})
+            continue
+        # Strip blockquotes and fenced code blocks so illustrative quoted examples never false-positive
+        normative = strip_fences_and_quotes(raw)
+        # Check unresolved placeholder literals in non-quoted normative text
+        for tok in placeholder_tokens:
+            if tok in normative:
+                errors.append({
+                    "code": "PHASE6_UNRESOLVED_PLACEHOLDER",
+                    "path": rel,
+                    "placeholder": tok,
+                })
+        # Check every ## section has substantive content (not heading-only / blank / separator-only)
+        sections: list[tuple[str, list[str]]] = []
+        cur_heading: str | None = None
+        cur_lines: list[str] = []
+        for line in normative.splitlines():
+            s = line.strip()
+            if s.startswith("## "):
+                if cur_heading is not None:
+                    sections.append((cur_heading, cur_lines))
+                cur_heading = s
+                cur_lines = []
+            elif cur_heading is not None:
+                cur_lines.append(s)
+        if cur_heading is not None:
+            sections.append((cur_heading, cur_lines))
+
+        if not sections:
+            errors.append({"code": "PHASE6_NO_SECTIONS", "path": rel})
+        for heading, slines in sections:
+            substantive = [
+                ln for ln in slines
+                if ln
+                and not re.match(r"^[-|:—\s]+$", ln)
+                and not re.match(r"^\|\s*#\s*\||^\|\s*排名\s*\||^\|\s*维度\s*\||^\|\s*类别\s*\||^\|\s*阶段\s*\||^\|\s*已达成\s*\|", ln)
+            ]
+            if not substantive:
+                errors.append({
+                    "code": "PHASE6_EMPTY_OR_HEADING_ONLY_SECTION",
+                    "path": rel,
+                    "section": heading,
+                })
+
+    # Also check ops-assets.md for unresolved cage port
+    ops = root_p / "assessment/_internal/ops-assets.md"
+    if ops.is_file():
+        ops_norm = strip_fences_and_quotes(ops.read_text(encoding="utf-8", errors="ignore"))
+        for tok in ("<待填", "<PROJECT_CAGE_PORT>"):
+            if tok in ops_norm:
+                errors.append({"code": "PHASE6_UNRESOLVED_PLACEHOLDER", "path": "assessment/_internal/ops-assets.md", "placeholder": tok})
+
+    # Run authoritative pure h-gates-stop.py --mode check --phase6
+    hook_py = root_p / ".claude/hooks/h-gates-stop.py"
+    if hook_py.is_file():
+        proc = subprocess.run(
+            [sys.executable, str(hook_py), "--mode", "check", "--repo", root, "--phase6", "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode != 0:
+            try:
+                hdata = json.loads(proc.stdout)
+                for v in hdata.get("violations", []):
+                    errors.append({
+                        "code": f"H_GATE_{v.get('code', 'VIOLATION')}",
+                        "gate": v.get("gate"),
+                        "detail": v.get("detail"),
+                    })
+            except Exception:
+                errors.append({"code": "H_GATE_CHECK_FAILED", "detail": proc.stderr.strip() or proc.stdout.strip()})
+    else:
+        errors.append({"code": "PHASE6_MISSING_HGATE_ENGINE", "path": ".claude/hooks/h-gates-stop.py"})
+
+    return errors
+
+
+def build_software_links_tokens(args: argparse.Namespace, root: str, pitfalls_rel: str) -> dict[str, str]:
+    nav_lines = ["- [README.md](README.md) — 项目概览与运行方式"]
+    doc_lines = ["- 规则与流程：[AGENTS.md](AGENTS.md)"]
+    index_lines: list[str] = []
+    progress_lines = ["- [README.md](../../README.md)", "- [AGENTS.md](../../AGENTS.md)"]
+
+    has_docs_readme = args.profile == "full" or os.path.isfile(os.path.join(root, "docs/README.md"))
+    has_pitfalls = args.profile == "full" or os.path.isfile(os.path.join(root, pitfalls_rel))
+    has_workflow = args.with_workflow_doc or os.path.isfile(os.path.join(root, "docs/review/ai-workflow.md"))
+    sprints = detect_sprint_files(root)
+    has_sprint_index = (args.profile == "full" and (args.with_sprint_index or bool(sprints))) or os.path.isfile(os.path.join(root, "docs/sprint/README.md"))
+
+    if has_docs_readme:
+        nav_lines.append("- [docs/README.md](docs/README.md) — 文档导航索引")
+        doc_lines.append("- 文档索引：[docs/README.md](docs/README.md)")
+        progress_lines.append("- [docs/README.md](../README.md)")
+
+    if args.profile != "impl-only":
+        nav_lines.append("- [docs/task/progress.md](docs/task/progress.md) — 活跃任务游标")
+        doc_lines.append("- 进度游标：[docs/task/progress.md](docs/task/progress.md)")
+        index_lines.append("- [task/progress.md](task/progress.md) — 活跃任务游标")
+
+    if has_pitfalls:
+        nav_lines.append(f"- [{pitfalls_rel}]({pitfalls_rel}) — 活跃坑位卡片")
+        doc_lines.append(f"- 活跃坑位：[{pitfalls_rel}]({pitfalls_rel})")
+        rel_from_docs = pitfalls_rel[len("docs/"):] if pitfalls_rel.startswith("docs/") else f"../{pitfalls_rel}"
+        index_lines.append(f"- [{pitfalls_rel}]({rel_from_docs}) — 活跃坑位卡片")
+        rel_from_task = os.path.relpath(pitfalls_rel, "docs/task").replace(os.sep, "/")
+        progress_lines.append(f"- [{pitfalls_rel}]({rel_from_task})")
+
+    if has_sprint_index:
+        nav_lines.append("- [docs/sprint/README.md](docs/sprint/README.md) — Sprint 索引")
+        index_lines.append("- [sprint/README.md](sprint/README.md) — Sprint 索引")
+    elif sprints:
+        for sf in sprints:
+            index_lines.append(f"- [{sf}]({sf[len('docs/'):]})")
+
+    if has_workflow:
+        nav_lines.append("- [docs/review/ai-workflow.md](docs/review/ai-workflow.md) — 完整工作流参考手册（opt-in）")
+        index_lines.append("- [review/ai-workflow.md](review/ai-workflow.md) — 完整工作流参考手册")
+
+    # Include any existing domain docs dirs in docs/README.md without fabricating stubs
+    for extra_sub in ("spec", "design", "research"):
+        sub_readme = os.path.join(root, "docs", extra_sub, "README.md")
+        if os.path.isfile(sub_readme):
+            index_lines.append(f"- [docs/{extra_sub}/README.md]({extra_sub}/README.md)")
+
+    return {
+        "__NAV_LINKS__": "\n".join(nav_lines),
+        "__DOC_LINKS__": "\n".join(doc_lines),
+        "__DOCS_INDEX_ITEMS__": "\n".join(index_lines) if index_lines else "- [README.md](../README.md)",
+        "__PROGRESS_LINKS__": "\n".join(progress_lines),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Spec architecture bootstrap & doc-health auditor (v3.1)")
+    parser.add_argument("--root", default=os.getcwd(), help="Target repository root")
     parser.add_argument("--mode", choices=["audit", "write"], default="write")
-    parser.add_argument("--profile", choices=["minimal", "full", "pentest"], default="full")
+    parser.add_argument("--profile", choices=["minimal", "full", "impl-only", "pentest"], default=None)
+    parser.add_argument("--ledger-repo", default=None, help="Distinct decision/ledger repo path (required for impl-only)")
+    parser.add_argument("--with-workflow-doc", action="store_true", help="Opt-in: stamp docs/review/ai-workflow.md")
+    parser.add_argument("--with-sprint-index", action="store_true", help="Opt-in: materialize docs/sprint/README.md")
+    parser.add_argument("--with-full-report", action="store_true", help="Pentest Phase 6: materialize 02/04/05/06 chapters")
+    parser.add_argument("--link-proxy-guide", action="store_true", help="Opt-in for software repos: link docs/proxy-guide.md")
     parser.add_argument("--runbook-path", default=None, help="Custom path to ptes-runbook.md (pentest profile)")
-    parser.add_argument("--update-existing", action="store_true")
+    parser.add_argument("--goal-stop-enforce", action="store_true", help="Pentest opt-in: set h-gates stop_policy to enforce-once")
+    parser.add_argument("--update-managed", action="store_true", help="Refresh kit-managed files (preserving user-authored collisions)")
+    parser.add_argument("--update-existing", action="store_true", help="Deprecated alias for --update-managed (never overwrites create-only files)")
+    parser.add_argument("--allow-missing-skills", action="store_true", help="Allow isolated pentest write when skills-pentest/ is absent")
+    parser.add_argument("--strict", action="store_true", help="Audit mode: exit 1 on any error or warning")
+    parser.add_argument("--check-complete", action="store_true", help="Audit mode (pentest): enforce Phase-6 deliverable completeness & H-gate check")
     parser.add_argument("--print-json", action="store_true")
     args = parser.parse_args()
 
-    root = os.path.abspath(args.root)
-    project_name = os.path.basename(root.rstrip(os.sep)) or "Project"
+    # Profile defaulting & fail-fast --ledger-repo contract
+    if args.profile is None:
+        args.profile = "impl-only" if args.ledger_repo else "full"
+
+    root_abs = os.path.abspath(args.root)
+    root_real = os.path.realpath(root_abs)
+
+    ledger_repo_display = ""
+    if args.profile == "impl-only":
+        if not args.ledger_repo:
+            print("error: --profile impl-only requires --ledger-repo <path>", file=sys.stderr)
+            return 2
+        ledger_abs = os.path.abspath(os.path.expanduser(args.ledger_repo))
+        if not os.path.isdir(ledger_abs):
+            print(f"error: --ledger-repo path does not exist: {ledger_abs}", file=sys.stderr)
+            return 2
+        if os.path.realpath(ledger_abs) == root_real:
+            print("error: --ledger-repo must resolve to a directory distinct from --root", file=sys.stderr)
+            return 2
+        ledger_repo_display = os.path.relpath(ledger_abs, root_abs).replace(os.sep, "/")
+
+    update_managed = args.update_managed or args.update_existing
+    default_name = os.path.basename(root_abs.rstrip(os.sep)) or "Project"
     date = datetime.now().strftime("%Y-%m-%d")
 
-    if args.mode == "write":
-        _link_proxy_guide(root)
+    languages, manifests = detect_languages(root_abs)
+    entrypoints = detect_entrypoints(root_abs)
+    pkg_json = parse_package_json(root_abs)
+    project_name = default_name if args.profile == "pentest" else detect_project_name(root_abs, default_name)
+    project_slug = slugify(default_name)
+
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    links_log: list[dict[str, str]] = []
+    created: list[str] = []
+    updated: list[str] = []
+    skipped: list[str] = []
+    missing: list[str] = []
+    unmanaged_collisions: list[str] = []
+    mounted_skills: list[str] = []
+    unmounted_pentest_skills: list[str] = []
+
+    pitfalls_rel = "docs/task/pitfalls.md"
+    if args.profile in ("minimal", "full"):
+        pitfalls_rel, p_errs, p_warns = detect_existing_pitfalls(root_abs)
+        errors.extend(p_errs)
+        warnings.extend(p_warns)
+
+    specs = build_profile_specs(args, root_abs, pitfalls_rel)
+
+    tokens: dict[str, str] = {
+        "__PROJECT_NAME__": project_name,
+        "__PROJECT_SLUG__": project_slug,
+        "__DATE__": date,
+        "__LANGUAGES__": ", ".join(languages) if languages else "TBD",
+        "__ENTRYPOINTS__": ", ".join(entrypoints) if entrypoints else "TBD",
+        "__MANIFESTS__": ", ".join(manifests) if manifests else "TBD",
+        "__QUICK_START__": build_quickstart(languages, entrypoints, pkg_json),
+        "__TEST_COMMANDS__": build_test_commands(languages, pkg_json, root_abs),
+        "__PITFALLS_PATH__": pitfalls_rel,
+        "__LEDGER_REPO__": ledger_repo_display or "<ledger-repo>",
+    }
+    if args.profile != "pentest":
+        tokens.update(build_software_links_tokens(args, root_abs, pitfalls_rel))
+
+    # Validate template availability upfront (damaged install must NEVER look healthy)
+    loaded_templates: dict[str, str] = {}
+    for spec in specs:
+        if spec.template_rel is None:
+            continue
+        tpath = os.path.join(TEMPLATES_DIR, spec.template_rel)
+        if not os.path.isfile(tpath):
+            errors.append({
+                "code": "MISSING_PACKAGE_TEMPLATE",
+                "path": spec.rel,
+                "template": spec.template_rel,
+                "detail": f"Required skill template missing: {tpath}",
+            })
+            continue
+        loaded_templates[spec.rel] = Path(tpath).read_text(encoding="utf-8")
+
+    # Handle profile files
+    for spec in specs:
+        target_path = os.path.join(root_abs, spec.rel)
+        exists = os.path.lexists(target_path)
+        if not exists:
+            missing.append(spec.rel)
+
+        if args.mode == "audit":
+            if exists:
+                if os.path.islink(target_path) and not os.path.exists(target_path):
+                    errors.append({"code": "BROKEN_SYMLINK", "path": spec.rel, "target": os.readlink(target_path)})
+                elif spec.executable and not os.access(target_path, os.X_OK):
+                    errors.append({"code": "MISSING_EXECUTABLE_BIT", "path": spec.rel})
+            continue
+
+        # Write mode
+        if spec.rel == ".claude/settings.json":
+            desired = {
+                "matcher": "",
+                "hooks": [{"type": "command", "command": "bash .claude/hooks/h-gates-stop.sh"}],
+            }
+            res = merge_json_stop_hook(root_abs, root_real, spec.rel, desired, "h-gates-stop", errors)
+            if res == "created":
+                created.append(spec.rel)
+            elif res == "updated":
+                updated.append(spec.rel)
+            else:
+                skipped.append(spec.rel)
+            continue
+
+        if spec.rel == ".agents/hooks.json":
+            desired = {
+                "hooks": [{"type": "command", "command": "python3 .claude/hooks/h-gates-stop.py --mode stop --protocol agy", "timeout": 30}],
+            }
+            res = merge_json_stop_hook(root_abs, root_real, spec.rel, desired, "h-gates-stop", errors)
+            if res == "created":
+                created.append(spec.rel)
+            elif res == "updated":
+                updated.append(spec.rel)
+            else:
+                skipped.append(spec.rel)
+            continue
+
+        if spec.rel == "docs/README.md":
+            tpl = loaded_templates.get(spec.rel)
+            if tpl is None:
+                continue
+            rendered = render_tokens(tpl, tokens)
+            block_body = "## Active Documents\n" + tokens["__DOCS_INDEX_ITEMS__"]
+            res = merge_managed_block(root_abs, root_real, spec.rel, DOCS_INDEX_BEGIN, DOCS_INDEX_END, block_body, rendered, errors)
+            if res == "created":
+                created.append(spec.rel)
+            elif res == "updated":
+                updated.append(spec.rel)
+            else:
+                skipped.append(spec.rel)
+            continue
+
+        if spec.rel == "docs/sprint/README.md":
+            sprints = detect_sprint_files(root_abs)
+            s_lines = "\n".join(f"- [{os.path.basename(sf)}]({os.path.basename(sf)})" for sf in sprints) if sprints else "- （尚未创建 sprint 文档）"
+            full_doc = f"# Sprint Index\n\n{DOCS_INDEX_BEGIN}\n{s_lines}\n{DOCS_INDEX_END}\n"
+            res = merge_managed_block(root_abs, root_real, spec.rel, DOCS_INDEX_BEGIN, DOCS_INDEX_END, s_lines, full_doc, errors)
+            if res == "created":
+                created.append(spec.rel)
+            elif res == "updated":
+                updated.append(spec.rel)
+            else:
+                skipped.append(spec.rel)
+            continue
+
+        tpl = loaded_templates.get(spec.rel)
+        if tpl is None:
+            continue
+        content = render_tokens(tpl, tokens)
+        if spec.rel == ".claude/hooks/h-gates-config.json" and args.goal_stop_enforce:
+            cfg = json.loads(content)
+            cfg["stop_policy"] = "enforce-once"
+            content = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+
+        res = safe_write_file(
+            root_abs, root_real, spec.rel, content, spec.ownership, update_managed, spec.executable, errors, unmanaged_collisions
+        )
+        if res == "created":
+            created.append(spec.rel)
+        elif res == "updated":
+            updated.append(spec.rel)
+        else:
+            skipped.append(spec.rel)
+
+    # External symlinks, pentest skill mounts, and .gitignore hygiene
+    need_proxy = args.profile == "pentest" or args.link_proxy_guide
+    if need_proxy:
+        proxy_target = os.path.expanduser("~/project/family_network/docs/proxy-guide.md")
+        proxy_link = os.path.join(root_abs, "docs", "proxy-guide.md")
+        if args.mode == "write":
+            if os.path.exists(proxy_target):
+                ensure_valid_symlink(proxy_link, proxy_target, "docs/proxy-guide.md", relink_wrong_target=False, links_log=links_log)
+            else:
+                warnings.append({"code": "PROXY_GUIDE_HOST_MISSING", "target": proxy_target})
+        else:
+            if os.path.islink(proxy_link) and not os.path.exists(proxy_link):
+                errors.append({"code": "BROKEN_SYMLINK", "path": "docs/proxy-guide.md", "target": os.readlink(proxy_link)})
+            elif not os.path.exists(proxy_link) and os.path.exists(proxy_target):
+                warnings.append({"code": "MISSING_PROXY_GUIDE_LINK", "path": "docs/proxy-guide.md"})
 
     if args.profile == "pentest":
+        runbook_target = os.path.expanduser(
+            args.runbook_path or "~/project/obsidian/20-Topics/兵器库-主流程runbook-PTES对齐.md"
+        )
+        runbook_link = os.path.join(root_abs, "docs", "ptes-runbook.md")
         if args.mode == "write":
-            _link_ptes_runbook(root, args.runbook_path)
-            _mount_pentest_skills(root)
-        return _run_pentest(root, project_name, date, args)
-
-    apply_template_overrides()
-
-    languages, manifests = detect_languages(root)
-    entrypoints = detect_entrypoints(root)
-    pkg_json = parse_package_json(root)
-    project_name = detect_project_name(root, project_name)
-    quick_start_cn, quick_start_en = build_quickstart(languages, entrypoints, pkg_json)
-    test_cn, test_en = build_test_commands(languages, pkg_json, root)
-    module_maps = render_module_maps(root)
-
-    sprint_files = detect_sprint_files(root)
-    sprint_block = "\n".join(f"- {name}" for name in sprint_files) if sprint_files else "- docs/sprint/sprint1.md"
-
-    required = [
-        "README.md",
-        "README.en.md",
-        "AGENTS.md",
-        "CLAUDE.md",
-        "docs/README.md",
-        "docs/task/progress.md",
-        "docs/sprint/README.md",
-        "docs/spec/README.md",
-        "docs/design/README.md",
-    ]
-
-    if args.profile == "full":
-        required.extend([
-            "docs/rules/PROJECT_RULES.md",
-            "docs/review/ai-workflow.md",
-            "docs/qa/tests_guideline.txt",
-            "docs/qa/pitfalls.md",
-            "docs/qa/pitfalls_archive/README.md",
-            "docs/task/archive/.gitkeep",
-            "docs/research/README.md",
-        ])
-
-    created = []
-    skipped = []
-    missing = []
-
-    context = {
-        "project_name": project_name,
-        "date": date,
-        "languages": format_list(languages),
-        "entrypoints": format_list(entrypoints),
-        "manifests": format_list(manifests),
-        "quick_start_cn": quick_start_cn,
-        "quick_start_en": quick_start_en,
-        "test_commands": format_list([test_cn]),
-        "module_maps": module_maps,
-        "sprint_files": sprint_block,
-    }
-
-    for rel in required:
-        path = os.path.join(root, rel)
-        exists = os.path.exists(path)
-        if exists and not args.update_existing:
-            skipped.append(rel)
-            continue
-        if not exists:
-            missing.append(rel)
-        if args.mode == "write":
-            template = TEMPLATES.get(rel)
-            if template is None:
-                continue
-            content = render_template(rel, template, context)
-            result = write_file(path, content, overwrite=args.update_existing)
-            if result in ("created", "updated"):
-                created.append(rel)
-
-    module_maps_result = []
-    for module_dir in DEFAULT_MODULE_DIRS:
-        abs_dir = os.path.join(root, module_dir)
-        if not os.path.isdir(abs_dir):
-            continue
-        map_rel = os.path.join(module_dir, "README.md")
-        map_path = os.path.join(root, map_rel)
-        if os.path.exists(map_path):
-            module_maps_result.append({"path": map_rel, "status": "exists"})
-            continue
-        if args.mode == "write":
-            entry_list = find_module_entrypoints(abs_dir)
-            entry_text = "- " + "\n- ".join(entry_list) if entry_list else "- TBD"
-            content = MODULE_MAP_TEMPLATE.format(module_path=module_dir, entrypoints=entry_text)
-            write_file(map_path, content, overwrite=args.update_existing)
-            module_maps_result.append({"path": map_rel, "status": "created"})
+            if os.path.exists(runbook_target):
+                ensure_valid_symlink(runbook_link, runbook_target, "docs/ptes-runbook.md", relink_wrong_target=False, links_log=links_log)
+            else:
+                warnings.append({"code": "PTES_RUNBOOK_HOST_MISSING", "target": runbook_target})
         else:
-            module_maps_result.append({"path": map_rel, "status": "missing"})
+            if os.path.islink(runbook_link) and not os.path.exists(runbook_link):
+                errors.append({"code": "BROKEN_SYMLINK", "path": "docs/ptes-runbook.md", "target": os.readlink(runbook_link)})
 
+        mounted_skills, unmounted_pentest_skills = mount_pentest_skills(root_abs, args.mode, links_log)
+        if unmounted_pentest_skills:
+            if args.mode == "write" and not args.allow_missing_skills:
+                errors.append({
+                    "code": "MISSING_PENTEST_SKILLS_SOURCE",
+                    "skills": unmounted_pentest_skills,
+                    "detail": f"Required pentest skills not found under {os.path.join(KIT_ROOT, 'skills-pentest')}.",
+                })
+            elif args.mode == "audit":
+                errors.append({
+                    "code": "UNMOUNTED_PENTEST_SKILLS",
+                    "skills": unmounted_pentest_skills,
+                    "detail": "Repo-local pentest skills missing from .claude/skills/ or .agents/skills/.",
+                })
+            else:
+                warnings.append({"code": "UNMOUNTED_PENTEST_SKILLS", "skills": unmounted_pentest_skills})
+
+        if args.mode == "write":
+            gi_entries = [
+                "docs/proxy-guide.md",
+                "docs/ptes-runbook.md",
+                ".claude/skills/",
+                ".agents/skills/",
+                "assessment/_internal/.kb-events-state",
+                "assessment/_internal/kb-drive.json",
+            ]
+            gi_body = "\n".join(gi_entries)
+            gi_full = f"{GITIGNORE_BEGIN}\n{gi_body}\n{GITIGNORE_END}\n"
+            res = merge_managed_block(root_abs, root_real, ".gitignore", GITIGNORE_BEGIN, GITIGNORE_END, gi_body, gi_full, errors)
+            if res == "created":
+                created.append(".gitignore")
+            elif res == "updated":
+                updated.append(".gitignore")
+    elif args.link_proxy_guide and args.mode == "write":
+        gi_body = "docs/proxy-guide.md"
+        gi_full = f"{GITIGNORE_BEGIN}\n{gi_body}\n{GITIGNORE_END}\n"
+        res = merge_managed_block(root_abs, root_real, ".gitignore", GITIGNORE_BEGIN, GITIGNORE_END, gi_body, gi_full, errors)
+        if res == "created":
+            created.append(".gitignore")
+        elif res == "updated":
+            updated.append(".gitignore")
+
+    # Audit checks (strictly read-only!)
+    if args.mode == "audit":
+        for mrel in missing:
+            errors.append({"code": "MISSING_REQUIRED_FILE", "path": mrel})
+        md_errs, md_warns = audit_markdown_health(root_abs, args)
+        errors.extend(md_errs)
+        warnings.extend(md_warns)
+        if args.check_complete:
+            if args.profile != "pentest":
+                errors.append({"code": "CHECK_COMPLETE_PENTEST_ONLY", "detail": "--check-complete applies to --profile pentest."})
+            else:
+                errors.extend(audit_pentest_phase6_complete(root_abs))
+
+    ok = len(errors) == 0 and (not args.strict or len(warnings) == 0)
     summary = {
-        "root": root,
+        "root": root_abs,
         "mode": args.mode,
         "profile": args.profile,
+        "ok": ok,
         "missing": missing,
         "created": created,
+        "updated": updated,
         "skipped": skipped,
-        "module_maps": module_maps_result,
+        "links": links_log,
+        "mounted_skills": mounted_skills,
+        "unmounted_pentest_skills": unmounted_pentest_skills,
+        "unmanaged_collisions": unmanaged_collisions,
+        "errors": errors,
+        "warnings": warnings,
+        "module_maps": [],
     }
 
     if args.print_json:
-        print(json.dumps(summary, ensure_ascii=True, indent=2))
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print("Spec architecture summary")
-        print(f"root: {root}")
+        print(f"root: {root_abs}")
         print(f"mode: {args.mode}")
         print(f"profile: {args.profile}")
         print(f"missing: {len(missing)}")
         print(f"created: {len(created)}")
-        print(f"module_maps: {len(module_maps_result)}")
+        print(f"updated: {len(updated)}")
+        print(f"skipped: {len(skipped)}")
+        print(f"errors: {len(errors)}")
+        print(f"warnings: {len(warnings)}")
+        for e in errors:
+            print(f"  ERROR [{e.get('code')}]: {json.dumps(e, ensure_ascii=False)}", file=sys.stderr)
+        for w in warnings:
+            print(f"  WARN  [{w.get('code')}]: {json.dumps(w, ensure_ascii=False)}", file=sys.stderr)
+
+    if args.mode == "write":
+        return 0 if len(errors) == 0 else 1
+    if args.strict or args.check_complete:
+        return 0 if ok else 1
+    return 0 if len(errors) == 0 else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

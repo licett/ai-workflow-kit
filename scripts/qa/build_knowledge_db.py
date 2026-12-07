@@ -24,27 +24,29 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-
-def _default_memory_dir() -> Path:
-    slug = "-" + str(REPO_ROOT).lstrip("/").replace("/", "-")
+def _default_memory_dir(repo_root: Path) -> Path:
+    slug = "-" + str(repo_root.resolve()).lstrip("/").replace("/", "-")
     return Path.home() / ".claude" / "projects" / slug / "memory"
 
 
-MEMORY_DIR = _default_memory_dir()
-
-SOURCES = {
-    "pitfalls": "docs/qa/pitfalls_archive/*.md",
-    "sprint": "docs/sprint/sprint*.md",
-    "progress": "docs/task/archive/*.md",
-    "spec": "docs/spec/*.md",
+SOURCES: dict[str, list[str]] = {
+    "pitfalls": [
+        "docs/task/pitfalls.md",
+        "docs/qa/pitfalls.md",
+        "pitfalls.md",
+        "docs/task/pitfalls_archive/*.md",
+        "docs/qa/pitfalls_archive/*.md",
+    ],
+    "sprint": ["docs/sprint/sprint*.md"],
+    "progress": ["docs/task/progress.md", "docs/task/archive/*.md"],
+    "spec": ["docs/spec/*.md"],
 }
 
 # Memory is outside repo root, handled separately
 MEMORY_GLOB = "*.md"
 
 EXCLUDE_NAMES = {"README.md"}
-DEFAULT_DB = REPO_ROOT / "data" / "knowledge.sqlite3"
+DEFAULT_DB = Path.cwd() / "data" / "knowledge.sqlite3"
 
 HEADING_RE = re.compile(r"^#{1,6}\s+(.*\S)\s*$")
 SEARCH_KEYWORDS_INLINE_RE = re.compile(r"^-\s*Search keywords:\s*(.*)$", re.IGNORECASE)
@@ -155,49 +157,73 @@ def _extract_path_tokens(rel_path: str, scope: str, sprint_no: str) -> str:
     return " ".join(part for part in parts if part).strip()
 
 
-def _iter_docs() -> tuple[list[DocRow], dict[str, int]]:
+def _iter_docs(repo_root: Path, ledger_repo: Path | None = None) -> tuple[list[DocRow], dict[str, int]]:
     rows: list[DocRow] = []
     scope_counts: dict[str, int] = {}
+    seen_resolved: set[Path] = set()
+    seen_rel_paths: set[str] = set()
 
-    for scope, glob_pattern in SOURCES.items():
+    # Search ledger repo first (if provided), then implementation/project repo
+    roots_to_scan = [ledger_repo.resolve(), repo_root.resolve()] if ledger_repo else [repo_root.resolve()]
+    # Deduplicate scan roots while preserving order
+    unique_roots: list[Path] = []
+    for r in roots_to_scan:
+        if r not in unique_roots:
+            unique_roots.append(r)
+
+    for scope, glob_patterns in SOURCES.items():
         count = 0
-        for fpath in sorted(REPO_ROOT.glob(glob_pattern)):
-            if fpath.name in EXCLUDE_NAMES:
-                continue
-            content = _read_file(fpath)
-            if not content.strip():
-                continue
-            rel_path = str(fpath.relative_to(REPO_ROOT))
-            title = _extract_title(content, fpath.name)
-            headings = _extract_headings(content)
-            keywords = _extract_keywords(content)
-            sprint_no = _extract_sprint_no(rel_path, title)
-            path_tokens = _extract_path_tokens(rel_path, scope, sprint_no)
-            rows.append(
-                DocRow(
-                    scope=scope,
-                    path=rel_path,
-                    path_tokens=path_tokens,
-                    title=title,
-                    headings=headings,
-                    keywords=keywords,
-                    content=content,
-                    sprint_no=sprint_no,
-                    mtime=fpath.stat().st_mtime,
-                )
-            )
-            count += 1
+        for scan_root in unique_roots:
+            for glob_pattern in glob_patterns:
+                for fpath in sorted(scan_root.glob(glob_pattern)):
+                    if not fpath.is_file() or fpath.name in EXCLUDE_NAMES:
+                        continue
+                    resolved = fpath.resolve()
+                    if resolved in seen_resolved:
+                        continue
+                    content = _read_file(fpath)
+                    if not content.strip():
+                        continue
+                    rel_path = fpath.relative_to(scan_root).as_posix()
+                    if rel_path in seen_rel_paths:
+                        rel_path = f"{scan_root.name}/{rel_path}"
+                    seen_resolved.add(resolved)
+                    seen_rel_paths.add(rel_path)
+                    title = _extract_title(content, fpath.name)
+                    headings = _extract_headings(content)
+                    keywords = _extract_keywords(content)
+                    sprint_no = _extract_sprint_no(rel_path, title)
+                    path_tokens = _extract_path_tokens(rel_path, scope, sprint_no)
+                    rows.append(
+                        DocRow(
+                            scope=scope,
+                            path=rel_path,
+                            path_tokens=path_tokens,
+                            title=title,
+                            headings=headings,
+                            keywords=keywords,
+                            content=content,
+                            sprint_no=sprint_no,
+                            mtime=fpath.stat().st_mtime,
+                        )
+                    )
+                    count += 1
         scope_counts[scope] = count
 
     # Index CC auto-memory (outside repo root)
-    if MEMORY_DIR.exists():
+    memory_dir = _default_memory_dir(ledger_repo or repo_root)
+    if memory_dir.exists():
         count = 0
-        for fpath in sorted(MEMORY_DIR.glob(MEMORY_GLOB)):
+        for fpath in sorted(memory_dir.glob(MEMORY_GLOB)):
             if fpath.name in EXCLUDE_NAMES or fpath.name == "MEMORY.md":
+                continue
+            resolved = fpath.resolve()
+            if resolved in seen_resolved:
                 continue
             content = _read_file(fpath)
             if not content.strip():
                 continue
+            seen_resolved.add(resolved)
             title = _extract_title(content, fpath.name)
             headings = _extract_headings(content)
             keywords = _extract_keywords(content)
@@ -265,14 +291,16 @@ def _create_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-def build(db_path: Path = DEFAULT_DB) -> tuple[int, dict[str, int], int]:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.exists():
-        db_path.unlink()
+def build(db_path: Path | None = None, repo_root: Path | None = None, ledger_repo: Path | None = None) -> tuple[int, dict[str, int], int]:
+    root = (repo_root or Path.cwd()).resolve()
+    out_db = db_path or (root / "data" / "knowledge.sqlite3")
+    out_db.parent.mkdir(parents=True, exist_ok=True)
+    if out_db.exists():
+        out_db.unlink()
 
-    rows, scope_counts = _iter_docs()
+    rows, scope_counts = _iter_docs(root, ledger_repo)
 
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(out_db))
     conn.execute("PRAGMA journal_mode=OFF")
     conn.execute("PRAGMA synchronous=OFF")
     conn.execute("PRAGMA temp_store=MEMORY")
@@ -306,24 +334,27 @@ def build(db_path: Path = DEFAULT_DB) -> tuple[int, dict[str, int], int]:
     conn.execute("INSERT INTO docs_fts_trigram(docs_fts_trigram) VALUES ('rebuild')")
     conn.commit()
 
-    db_size = db_path.stat().st_size
+    db_size = out_db.stat().st_size
     conn.close()
     return len(rows), scope_counts, db_size
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build knowledge FTS5 database")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Output database path")
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Target repository root (default: cwd)")
+    parser.add_argument("--ledger-repo", type=Path, default=None, help="Optional separate decision/ledger repo root")
+    parser.add_argument("--db", type=Path, default=None, help="Output database path (default: <root>/data/knowledge.sqlite3)")
     args = parser.parse_args()
 
+    out_db = args.db or (args.root.resolve() / "data" / "knowledge.sqlite3")
     t0 = time.monotonic()
-    total, scope_counts, db_size = build(args.db)
+    total, scope_counts, db_size = build(out_db, repo_root=args.root, ledger_repo=args.ledger_repo)
     elapsed = time.monotonic() - t0
 
     print(f"Indexed {total} documents in {elapsed:.2f}s")
     for scope, count in scope_counts.items():
         print(f"  {scope}: {count}")
-    print(f"Database: {args.db} ({db_size / 1024:.0f} KB)")
+    print(f"Database: {out_db} ({db_size / 1024:.0f} KB)")
 
 
 if __name__ == "__main__":

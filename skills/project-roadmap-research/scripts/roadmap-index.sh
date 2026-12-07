@@ -11,13 +11,14 @@ for root in "${ROOTS[@]}"; do
 
   paths=(
     "AGENTS.md"
+    "CLAUDE.md"
     "README.md"
-    "README.en.md"
     "docs/README.md"
-    "docs/rules/PROJECT_RULES.md"
     "docs/task/progress.md"
+    "docs/task/pitfalls.md"
+    "docs/qa/pitfalls.md"
+    "pitfalls.md"
     "docs/review/ai-workflow.md"
-    "docs/qa/tests_guideline.txt"
     "docs/api/openapi.json"
   )
 
@@ -33,18 +34,11 @@ for root in "${ROOTS[@]}"; do
     done
   fi
 
-  if [[ -d "${root}/docs/design" ]]; then
-    echo "${root}/docs/design/"
-  fi
-
-  if [[ -d "${root}/docs/research" ]]; then
-    echo "${root}/docs/research/"
-  fi
-
-  if [[ -d "${root}/docs/qa" ]]; then
-    echo "${root}/docs/qa/"
-  fi
+  for sub in spec design research; do
+    if [[ -d "${root}/docs/${sub}" ]]; then
+      echo "${root}/docs/${sub}/"
+    fi
+  done
 
   echo
-
 done

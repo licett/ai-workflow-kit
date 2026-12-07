@@ -1,45 +1,48 @@
 ---
 name: spec-arch-adapter
-description: Bootstrap or audit a repository's spec documentation architecture (AGENTS.md, CLAUDE.md, docs index, progress/pitfalls, sprint layout, or pentest dossier shell with dual-protocol hooks and repo-local pentest skills).
+description: Bootstrap or audit a repository's spec documentation architecture (AGENTS.md, CLAUDE.md, docs index, progress/pitfalls, dual-repo impl-only, or pentest dossier shell with unified stdlib h-gates-stop.py and repo-local pentest skills).
 ---
 
-# Spec Architecture Adapter
+# Spec Architecture Adapter (v3.1)
 
 ## Quick Start
 
-- **Software project (full layout)**:
+- **Software project (full — 6 files)**:
   ```bash
   python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile full
   ```
-- **Software project (minimal layout)**:
+- **Software project (minimal — 4 files)**:
   ```bash
   python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile minimal
   ```
-- **Pentest engagement dossier shell** (assessment spine + data tree + pentest `AGENTS.md` + `h-gates-stop.sh` + `h-gates-agy-adapter.py` + `.agents/hooks.json` + auto-linked `docs/ptes-runbook.md` + repo-local `.claude/skills/` & `.agents/skills/` for `pentest-drive`/`pentest-pair`/`kb-lookup`):
+- **Dual-repo implementation repo (`impl-only` — 3 files, zero duplicate cursors)**:
   ```bash
-  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile pentest [--runbook-path <path>]
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <impl_repo> --mode write --profile impl-only --ledger-repo <ledger_repo>
   ```
-- **Read-only audit**:
+- **Pentest engagement dossier (Day-0 active spine + `_internal/` + `data/` + `h-gates-stop.py` + auto-linked runbook/proxy + repo-local pentest skills)**:
   ```bash
-  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode audit --profile full --print-json
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile pentest [--runbook-path <path>] [--goal-stop-enforce]
   ```
-- Pass `--update-existing` ONLY when explicitly asked to overwrite existing files.
+- **Pentest Phase-6 full report materialization & close gate**:
+  ```bash
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode write --profile pentest --with-full-report
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode audit --profile pentest --check-complete --print-json
+  ```
+- **Read-only structural audit** (checks missing files, broken symlinks, unexpanded tokens, broken local markdown links, permissions, dual pitfalls conflict):
+  ```bash
+  python3 ~/.claude/skills/spec-arch-adapter/scripts/spec_arch_audit.py --root <repo> --mode audit --profile full --strict --print-json
+  ```
 
-## Automatic Symlinks & Hygiene
-- In `--mode write`, the script **automatically creates (and repairs broken symlinks for)**:
-  - `docs/proxy-guide.md -> ~/project/family_network/docs/proxy-guide.md` (when the shared guide exists locally; register any new sing-box port in that single registry).
-  - In `--profile pentest`: `docs/ptes-runbook.md -> ~/project/obsidian/20-Topics/兵器库-主流程runbook-PTES对齐.md` (override via `--runbook-path`), plus repo-local symlinks for `pentest-drive`, `pentest-pair`, and `kb-lookup` under both `.claude/skills/` and `.agents/skills/` (discovered by Claude Code, Codex, and Antigravity).
-- Manual post-step for pentest engagements: fill `docs/opsec/opsec-policy.md` if project-specific OPSEC rules apply.
-
-## What It Creates (Software Profiles)
-- Entry docs: `README.md`, `README.en.md`, `AGENTS.md` (with Always-On Read-Only Analysis Guard), `CLAUDE.md`
-- Navigation & cursors: `docs/README.md`, `docs/task/progress.md`, `docs/sprint/README.md`, `docs/spec/README.md`, `docs/design/README.md`
-- Full profile additions: `docs/rules/PROJECT_RULES.md`, `docs/review/ai-workflow.md` (single source of truth for detailed workflow), `docs/qa/tests_guideline.txt`, `docs/qa/pitfalls.md`, `docs/qa/pitfalls_archive/README.md`, `docs/research/README.md`
-- Module maps: `config/README.md`, `src/*/README.md` (only for directories that already exist)
+## Profiles & Opt-In Flags
+- **`minimal` (4 files)**: `AGENTS.md` (with Always-On Read-Only Analysis Guard & inline v3 Pack card), `CLAUDE.md` (2-line file, never a symlink), `README.md`, `docs/task/progress.md`.
+- **`full` (6 files)**: `minimal` + `docs/README.md` (managed index block) + `docs/task/pitfalls.md` (preserves existing legacy `docs/qa/pitfalls.md` or root `pitfalls.md` without creating duplicates).
+- **`impl-only` (3 files)**: `AGENTS.md` (points cursors/sprints to `--ledger-repo`), `CLAUDE.md`, `README.md`.
+- **`pentest` (Day-0)**: `AGENTS.md`, `CLAUDE.md`, `docs/task/progress.md` (`UNINITIALIZED` sentinel + `GATE_SCHEMA: 3`), `assessment/{00-overview,01-scope,03-findings}.md`, `assessment/_internal/{index-process,ops-assets,attack-route,master-verdicts}.md`, `_templates/{blocked-evidence,skeptic-prompt,redgate-prompt,boundary-master-prompt}.md`, `data/{index.md,derived/ledger.md,derived/known-pool.md}`, unified `.claude/hooks/h-gates-stop.{py,sh}` + `h-gates-config.json` (`stop_policy: advisory` default; `--goal-stop-enforce` for opt-in `enforce-once`), merged `.claude/settings.json` + `.agents/hooks.json`, managed `.gitignore` block, `docs/ptes-runbook.md`, `docs/proxy-guide.md`, and repo-local `.claude/skills/` & `.agents/skills/`.
+- **Opt-in flags**: `--with-workflow-doc` (`docs/review/ai-workflow.md`), `--with-sprint-index` (`docs/sprint/README.md`), `--with-full-report` (Phase-6 `02/04/05/06`), `--link-proxy-guide` (software opt-in), `--update-managed` (refreshes kit-owned hooks/templates ONLY after verifying ownership; never overwrites `create-only` living docs).
 
 ## Content Generation Gate
 Before filling narrative summaries beyond detected facts:
 1. Explore architecture, entrypoints, tests, and `docs/task/progress.md` / sprint docs.
 2. Cite file paths for every factual claim and list an explicit `Evidence Index`.
-3. Keep placeholders (`TBD`) whenever evidence is insufficient; never invent architecture or status.
-4. Script never deletes files and never overwrites without `--update-existing`.
+3. Keep placeholders whenever evidence is insufficient; never invent architecture or status.
+4. Script never deletes files, never writes through symlinks, and never overwrites `create-only` living records.

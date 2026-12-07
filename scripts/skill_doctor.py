@@ -78,6 +78,7 @@ BANNED_GHOST_REFS = [
     "codex-pair.sh",
     "pairing-calibration.md",
     "/log-rootcause-triage",
+    "/code-review-expert",
     "acpx ",
     "acpx\n",
 ]
@@ -205,8 +206,8 @@ def inspect_repo(repo: Path, check_installed: bool) -> dict[str, Any]:
     if global_fm_bytes > 3800:
         errors.append(f"Global frontmatter total {global_fm_bytes}B exceeds 3800B budget")
 
-    # Also verify no legacy leaks in scripts/ and templates/
-    for extra_dir in (repo / "scripts", repo / "templates"):
+    # Also verify no legacy leaks or ghost refs in scripts/, templates/, and examples/
+    for extra_dir in (repo / "scripts", repo / "templates", repo / "examples"):
         if not extra_dir.is_dir():
             continue
         for fp in sorted(extra_dir.rglob("*")):
@@ -214,6 +215,9 @@ def inspect_repo(repo: Path, check_installed: bool) -> dict[str, Any]:
                 continue
             if fp.suffix in (".py", ".sh", ".md", ".json", ".txt"):
                 ftxt = fp.read_text(encoding="utf-8", errors="ignore")
+                for ghost in BANNED_GHOST_REFS:
+                    if ghost in ftxt:
+                        errors.append(f"Ghost reference {ghost!r} found in {fp}")
                 for legacy in BANNED_LEGACY_TOKENS:
                     if legacy in ftxt:
                         errors.append(f"Legacy project leak {legacy!r} found in {fp}")
@@ -222,10 +226,11 @@ def inspect_repo(repo: Path, check_installed: bool) -> dict[str, Any]:
     for exec_rel in (
         "skills/sprint-close-auditor/scripts/devflow_check.py",
         "skills/spec-arch-adapter/scripts/spec_arch_audit.py",
+        "skills/spec-arch-adapter/templates/pentest/.claude/hooks/h-gates-stop.py",
+        "skills/spec-arch-adapter/templates/pentest/.claude/hooks/h-gates-stop.sh",
         "skills-pentest/pentest-pair/scripts/box-lint.sh",
         "scripts/skill_doctor.py",
         "scripts/install_skills.py",
-        "scripts/h-gates-agy-adapter.py",
     ):
         ep = repo / exec_rel
         if not ep.is_file():

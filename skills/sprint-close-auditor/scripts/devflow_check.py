@@ -113,9 +113,11 @@ def parse_explicit_existing_paths(sprint_text: str) -> tuple[list[str], list[str
     existing_candidates: list[str] = []
     skipped_new: list[str] = []
     in_where_block = False
-    path_re = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9_-]+(?::\d+(?:-\d+)?)?)`")
+    # Capture full backtick span so both `path` (to-create) and `path (to-create)` are handled safely
+    backtick_re = re.compile(r"`([^`]+)`")
+    path_extract_re = re.compile(r"^([A-Za-z0-9_./-]+\.[A-Za-z0-9_-]+(?::\d+(?:-\d+)?)?)")
     new_marker_re = re.compile(
-        r"(?:\bnew\b|to[- ]?create|待新建|新建|新增文件|创建|will create|create:)", re.I
+        r"(?:\bnew\b|to[- ]?create|待新建|新建|新增文件|新增|创建|[（(]\s*新\s*[）)]|will create|create:)", re.I
     )
     where_header_re = re.compile(
         r"^(?:(?:#{1,6}|[-*+])\s*)?(?:\*\*)?(?:WHERE|Modify|Existing|改动文件|修改文件|范围边界)\b", re.I
@@ -127,29 +129,166 @@ def parse_explicit_existing_paths(sprint_text: str) -> tuple[list[str], list[str
             in_where_block = True
         elif line.startswith("#") or (in_where_block and line == ""):
             in_where_block = False
-        elif in_where_block and re.match(r"^(?:[-*+]\s*)?(?:\*\*)?(?:WHY|WHAT|HOW|TRUTH|PITFALL|DONE|DON'T|DoD|风险|产物)\b", line, re.I):
+        elif in_where_block and re.match(r"^(?:[-*+]\s*)?(?:\*\*)?(?:WHY|WHAT|HOW|TRUTH|PITFALL|DONE|DON'T|DoD|Rollback|风险|产物)\b", line, re.I):
             in_where_block = False
 
         if not in_where_block:
             continue
 
-        for m in path_re.finditer(line):
-            token = m.group(1).split(":", 1)[0]
+        for m in backtick_re.finditer(line):
+            span = m.group(1).strip()
+            pm = path_extract_re.match(span)
+            if not pm:
+                continue
+            token = pm.group(1).split(":", 1)[0]
             if token.startswith(("http", "/tmp/", "var/", "dist/")):
                 continue
             if "/" not in token and not token.endswith((".md", ".py", ".go", ".ts", ".js", ".rs", ".sh", ".json", ".yaml", ".yml", ".toml")):
                 continue
-            # Check new/to-create marker only in the token's local comma/semicolon clause
+            # Check new/to-create marker inside the backtick span OR in the token's local comma/semicolon clause
             left = max(line.rfind(",", 0, m.start()), line.rfind(";", 0, m.start()), line.rfind("、", 0, m.start()))
             right_candidates = [idx for idx in (line.find(",", m.end()), line.find(";", m.end()), line.find("、", m.end())) if idx != -1]
             right = min(right_candidates) if right_candidates else len(line)
             clause = line[left + 1 : right]
-            if new_marker_re.search(clause):
+            if new_marker_re.search(span) or new_marker_re.search(clause):
                 skipped_new.append(token)
             else:
                 existing_candidates.append(token)
 
     return sorted(set(existing_candidates)), sorted(set(skipped_new))
+
+
+PACK_HEADER_RE = re.compile(r"^(#{2,4})\s+((?:Pack\b|D\d+[a-z]?\b|P\d+\b|Wave\s*\d+\b)[^\n]*)", re.I)
+PACK_PLACEHOLDER_RE = re.compile(
+    r"^(?:tbd|todo|<待填[^>]*>|待填|待补充|\{[^}]+\}|\.\.\.|—|-|_+|xxx+)$", re.I
+)
+
+FIELD_SPECS: list[tuple[str, re.Pattern[str]]] = [
+    ("WHY", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?WHY(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("WHAT", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?WHAT(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("WHERE", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?WHERE(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("HOW MUCH", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?HOW\s+MUCH(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("TRUTH / PROXY", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?TRUTH(?:\s*/\s*PROXY)?(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("PITFALLS HIT", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?PITFALLS?(?:\s+HIT)?(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("DONE", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?DONE(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("DON'T", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?DON['’]?T(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+    ("Rollback", re.compile(r"^(?:[-*+]\s*|#{3,6}\s*)?(?:\*\*)?(?:Rollback|回滚|降级策略?)(?:\*\*)?\s*(?::|：)?\s*(.*)$", re.I)),
+]
+
+TIER_REQUIRED_FIELDS: dict[str, list[str]] = {
+    "T1": ["WHAT", "WHERE", "DONE"],
+    "T2": ["WHY", "WHAT", "WHERE", "HOW MUCH", "TRUTH / PROXY", "PITFALLS HIT", "DONE", "DON'T"],
+    "T3": ["WHY", "WHAT", "WHERE", "HOW MUCH", "TRUTH / PROXY", "PITFALLS HIT", "DONE", "DON'T", "Rollback"],
+}
+
+
+def extract_pack_blocks(sprint_text: str) -> list[tuple[str, list[str]]]:
+    """Extract (pack_header, body_lines) tuples ignoring fenced code blocks."""
+    packs: list[tuple[str, list[str]]] = []
+    cur_header: str | None = None
+    cur_level = 0
+    cur_lines: list[str] = []
+    in_fence = False
+
+    for line in sprint_text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            if cur_header is not None:
+                cur_lines.append(line)
+            continue
+        if not in_fence:
+            pm = PACK_HEADER_RE.match(line.strip())
+            if pm:
+                if cur_header is not None:
+                    packs.append((cur_header, cur_lines))
+                cur_level = len(pm.group(1))
+                cur_header = pm.group(2).strip()
+                cur_lines = []
+                continue
+            hm = re.match(r"^(#{1,6})\s+", line.strip())
+            if hm and cur_header is not None and len(hm.group(1)) <= cur_level:
+                packs.append((cur_header, cur_lines))
+                cur_header = None
+                cur_lines = []
+                continue
+        if cur_header is not None:
+            cur_lines.append(line)
+
+    if cur_header is not None:
+        packs.append((cur_header, cur_lines))
+    return packs
+
+
+def parse_pack_tier(header: str, body_lines: list[str]) -> tuple[str | None, str | None]:
+    """Return (concrete_tier, error_code) where concrete_tier is T1|T2|T3 or None."""
+    combined = header + "\n" + "\n".join(body_lines)
+    m = re.search(r"\bTier\s*[:：]\s*(?:\*\*)?([^\n|)\]`]+)", combined, re.I)
+    if not m:
+        return None, "MISSING_PACK_TIER"
+    raw_val = m.group(1).strip().strip("*").strip("`").strip()
+    # Strip trailing parenthetical notes or punctuation
+    token = raw_val.split()[0].rstrip("）),;，。") if raw_val else ""
+    if re.fullmatch(r"T[123]", token, re.I):
+        # Ensure it's not followed by `/T3` or `|T3`
+        if re.search(r"T[123]\s*[/|]\s*T[123]", raw_val, re.I):
+            return None, "AMBIGUOUS_PACK_TIER"
+        return token.upper(), None
+    return None, "AMBIGUOUS_PACK_TIER"
+
+
+def parse_pack_fields(body_lines: list[str]) -> dict[str, str]:
+    """Extract canonical Pack field values (including indented continuation lines)."""
+    found: dict[str, str] = {}
+    i = 0
+    n = len(body_lines)
+    while i < n:
+        stripped = body_lines[i].strip()
+        matched_field = None
+        val = ""
+        for fname, rx in FIELD_SPECS:
+            fm = rx.match(stripped)
+            if fm:
+                # Ensure line actually has a colon or is a heading (avoid prose starting with "What ...")
+                if ":" in stripped or "：" in stripped or stripped.startswith("#"):
+                    matched_field = fname
+                    val = fm.group(1).strip()
+                    break
+        if matched_field is None:
+            i += 1
+            continue
+        parts = [val] if val else []
+        j = i + 1
+        while j < n:
+            nxt = body_lines[j]
+            nxt_s = nxt.strip()
+            if not nxt_s:
+                break
+            if nxt_s.startswith("#"):
+                break
+            # Stop if next line starts another top-level Pack field
+            is_next_field = any(
+                rx.match(nxt_s) and (":" in nxt_s or "：" in nxt_s or nxt_s.startswith("#"))
+                for _, rx in FIELD_SPECS
+            )
+            if is_next_field:
+                break
+            if nxt.startswith((" ", "\t")) or stripped.startswith("#"):
+                parts.append(nxt_s.lstrip("-*+ ").strip())
+                j += 1
+                continue
+            break
+        found[matched_field] = " ".join(p for p in parts if p).strip()
+        i = j
+    return found
+
+
+def is_empty_or_placeholder(val: str) -> bool:
+    cleaned = val.strip().strip("`").strip()
+    if not cleaned:
+        return True
+    if "<待填" in cleaned or "<待补" in cleaned:
+        return True
+    return bool(PACK_PLACEHOLDER_RE.match(cleaned))
 
 
 def mode_design(args: argparse.Namespace) -> dict[str, Any]:
@@ -168,9 +307,46 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
     for mp in missing_paths:
         blockers.append({"code": "DECLARED_EXISTING_PATH_MISSING", "path": mp})
 
-    pack_headers = re.findall(r"^#{2,4}\s+(?:Pack|D\d+|P\d+|Wave\s*\d+)[^\n]*", text, re.M | re.I)
-    if not re.search(r"\b(?:DoD|验收标准|Acceptance|完成标准)\b", text, re.I):
-        warnings.append({"code": "MISSING_DOD_SECTION", "detail": "No explicit DoD / acceptance section detected"})
+    packs = extract_pack_blocks(text)
+    compat_legacy = bool(getattr(args, "compat_legacy", False))
+
+    if not compat_legacy:
+        if not packs:
+            blockers.append({
+                "code": "NO_PACKS_FOUND",
+                "detail": "Sprint document contains 0 Pack headers (`### Pack:` / `### D1`); pass --compat-legacy only for pre-v3 historical sprints.",
+            })
+        for header, body_lines in packs:
+            tier, tier_err = parse_pack_tier(header, body_lines)
+            if tier_err:
+                blockers.append({
+                    "code": tier_err,
+                    "pack": header,
+                    "detail": f"Pack `{header}` must declare one concrete Tier (`Tier: T1`, `T2`, or `T3`).",
+                })
+                continue
+            assert tier is not None
+            fields = parse_pack_fields(body_lines)
+            for req in TIER_REQUIRED_FIELDS[tier]:
+                if req not in fields:
+                    blockers.append({
+                        "code": "MISSING_PACK_FIELD",
+                        "pack": header,
+                        "tier": tier,
+                        "field": req,
+                        "detail": f"Pack `{header}` ({tier}) missing required field `{req}`.",
+                    })
+                elif is_empty_or_placeholder(fields[req]):
+                    blockers.append({
+                        "code": "EMPTY_PACK_FIELD",
+                        "pack": header,
+                        "tier": tier,
+                        "field": req,
+                        "detail": f"Pack `{header}` ({tier}) field `{req}` is empty or placeholder-only.",
+                    })
+
+    if not re.search(r"\b(?:DoD|DONE|验收标准|Acceptance|完成标准)\b", text, re.I):
+        warnings.append({"code": "MISSING_DOD_SECTION", "detail": "No explicit DoD / DONE / acceptance section detected"})
     if not re.search(r"(?:rollback|回滚|降级|revert)", text, re.I):
         warnings.append({"code": "MISSING_ROLLBACK_SECTION", "detail": "No rollback / degradation strategy detected"})
 
@@ -178,9 +354,10 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
         "mode": "design",
         "repo": str(repo),
         "sprint": str(sprint_path),
+        "compat_legacy": compat_legacy,
         "checked_existing_paths": len(candidates),
         "skipped_new_paths": len(skipped_new),
-        "pack_count": len(pack_headers),
+        "pack_count": len(packs),
         "ok": len(blockers) == 0,
         "blockers": blockers,
         "warnings": warnings,
@@ -562,8 +739,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
     if args.sprint:
         design_res = mode_design(args)
         for b in design_res["blockers"]:
-            if b["code"] == "DECLARED_EXISTING_PATH_MISSING":
-                blockers.append(b)
+            blockers.append(b)
 
     ok = len(blockers) == 0
     return {
@@ -591,6 +767,7 @@ def main() -> int:
     parser.add_argument("--expected-head", default=None, help="Expected candidate SHA to bind against HEAD (close mode)")
     parser.add_argument("--run-cmd", default=None, help="Native test command to execute mechanically (close mode)")
     parser.add_argument("--allow-skip", action="store_true", help="Explicitly exempt skipped tests in close mode")
+    parser.add_argument("--compat-legacy", action="store_true", help="Allow pre-v3 sprint docs without strict per-Pack Tier/8-element fields")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args()
 

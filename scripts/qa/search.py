@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+REPO_ROOT = Path.cwd()
 DEFAULT_DB = REPO_ROOT / "data" / "knowledge.sqlite3"
 DEFAULT_ALIAS_PATH = REPO_ROOT / "docs" / "spec" / "knowledge_query_aliases.json"
 
@@ -425,10 +425,15 @@ def main() -> None:
     )
     parser.add_argument("-n", "--num", type=int, default=5, help="Number of results (default: 5)")
     parser.add_argument("--json", action="store_true", dest="output_json", help="Output as JSON")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Database path")
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="Target repository root (default: cwd)")
+    parser.add_argument("--db", type=Path, default=None, help="Database path (default: <root>/data/knowledge.sqlite3)")
     args = parser.parse_args()
 
-    results = search(args.query, args.db, args.scope, args.num, args.output_json)
+    global DEFAULT_ALIAS_PATH
+    DEFAULT_ALIAS_PATH = args.root.resolve() / "docs" / "spec" / "knowledge_query_aliases.json"
+    _load_aliases.cache_clear()
+    db_path = args.db or (args.root.resolve() / "data" / "knowledge.sqlite3")
+    results = search(args.query, db_path, args.scope, args.num, args.output_json)
 
     if args.output_json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
