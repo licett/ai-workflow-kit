@@ -176,6 +176,16 @@ class TestWorkflowKitTierA(unittest.TestCase):
             codes2 = {w["code"] for w in json.loads(proc2.stdout)["warnings"]}
             self.assertNotIn("SUSPECT_TEST_WEAKENING", codes2)
 
+            # Refactoring assertion into `with pytest.raises(...):` must NOT trigger SUSPECT_TEST_WEAKENING
+            (repo / "test_app.py").write_text(
+                "import pytest\nfrom app import add\n\ndef test_add():\n    with pytest.raises(TypeError):\n        add(1, 'x')\n",
+                encoding="utf-8",
+            )
+            proc3 = run([sys.executable, str(DEVFLOW_CHECK), "--mode", "diff", "--repo", str(repo), "--base", base_sha, "--json"])
+            self.assertEqual(proc3.returncode, 0)
+            codes3 = {w["code"] for w in json.loads(proc3.stdout)["warnings"]}
+            self.assertNotIn("SUSPECT_TEST_WEAKENING", codes3)
+
     def test_04_devflow_check_close_hard_blockers_and_design_propagation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -244,6 +254,44 @@ class TestWorkflowKitTierA(unittest.TestCase):
             b_list = json.loads(p_bad_sprint.stdout)["blockers"]
             self.assertTrue(any(b["code"] == "MISSING_PACK_TIER" and "P2" in b.get("pack", "") for b in b_list))
 
+            # Unverified test execution count (`--run-cmd true`) -> MUST fail closed (exit 1, Partial)
+            p_unver = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--repo", str(repo),
+                "--base", old_sha, "--expected-head", head_sha, "--run-cmd", "true", "--json"
+            ])
+            self.assertEqual(p_unver.returncode, 1, f"`--run-cmd true` MUST NOT grant Complete: {p_unver.stdout}")
+            unver_data = json.loads(p_unver.stdout)
+            self.assertEqual(unver_data["verdict_cap"], "Partial")
+            self.assertIn("EXECUTION_COUNT_UNVERIFIED", {b["code"] for b in unver_data["blockers"]})
+
+            # Custom runner emitting machine-readable count: N=0 blocks, N>0 passes
+            p_custom0 = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--repo", str(repo),
+                "--base", old_sha, "--expected-head", head_sha,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=0", "--json"
+            ])
+            self.assertEqual(p_custom0.returncode, 1)
+            self.assertIn("ZERO_TESTS_EXECUTED", {b["code"] for b in json.loads(p_custom0.stdout)["blockers"]})
+
+            p_custom3 = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--repo", str(repo),
+                "--base", old_sha, "--expected-head", head_sha,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=3", "--json"
+            ])
+            self.assertEqual(p_custom3.returncode, 0, p_custom3.stdout)
+            c3_data = json.loads(p_custom3.stdout)
+            self.assertEqual(c3_data["verdict_cap"], "Complete")
+            self.assertEqual(c3_data["rerun"]["executed_count"], 3)
+
+            # Standalone close WITHOUT --base preserves rerun and warns DIFF_UNASSESSED
+            p_nobase = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--repo", str(repo),
+                "--expected-head", head_sha,
+                "--run-cmd", f"{sys.executable} -m unittest discover -v", "--json"
+            ])
+            self.assertEqual(p_nobase.returncode, 0, p_nobase.stdout)
+            self.assertIn("DIFF_UNASSESSED", {w["code"] for w in json.loads(p_nobase.stdout)["warnings"]})
+
             # Clean close without bad sprint -> PASS
             p_ok = run([
                 sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--repo", str(repo),
@@ -255,6 +303,27 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertEqual(ok_data["verdict_cap"], "Complete")
             self.assertEqual(ok_data["rerun"]["executed_count"], 1)
             self.assertEqual(ok_data["rerun"]["skipped_count"], 0)
+            self.assertNotIn("DIFF_UNASSESSED", {w["code"] for w in ok_data["warnings"]})
+
+            # Final fixup commit that weakens a test assertion + adds a secret-header fixture:
+            # mode_close with --base surfaces diff signals as warnings (not false-positive hard blocks)
+            (repo / "test_ok.py").write_text(
+                "import unittest\nSAMPLE_KEY = '-----BEGIN PRIVATE KEY-----'\n"
+                "class T(unittest.TestCase):\n    def test_one(self):\n        pass\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "test_ok.py"], repo)
+            run(["git", "commit", "-q", "-m", "c3-fixup"], repo)
+            c3_sha = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+            p_fixup = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--repo", str(repo),
+                "--base", head_sha, "--expected-head", c3_sha,
+                "--run-cmd", f"{sys.executable} -m unittest discover -v", "--json"
+            ])
+            self.assertEqual(p_fixup.returncode, 0, p_fixup.stdout)
+            fixup_warns = {w["code"] for w in json.loads(p_fixup.stdout)["warnings"]}
+            self.assertIn("SUSPECT_TEST_WEAKENING", fixup_warns)
+            self.assertIn("POSSIBLE_SECRET_IN_DIFF", fixup_warns)
 
     def test_05_devflow_check_design_strict_packs_and_templates(self) -> None:
         with tempfile.TemporaryDirectory() as td:

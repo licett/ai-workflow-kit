@@ -30,8 +30,8 @@ EXEMPT_RE = re.compile(r"(?:EXEMPT:|skip-exempt|ALLOW_SKIP)", re.I)
 
 ASSERT_RE = re.compile(
     r"(?:\bassert\b|\bassertEqual\b|\bassertTrue\b|\bassertFalse\b|\bassertRaises\b|"
-    r"\brequire\.[A-Z]\w*\(|\bassert\.[A-Z]\w*\(|\bexpect\s*\(|\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(|"
-    r"\bassert_eq!\b|\bassert_ne!\b|\bassert!\b)"
+    r"\bpytest\.raises\s*\(|\brequire\.[A-Z]\w*\(|\bassert\.[A-Z]\w*\(|\bexpect\s*\(|"
+    r"\bt\.(?:Error|Errorf|Fatal|Fatalf)\s*\(|\bassert_eq!\b|\bassert_ne!\b|\bassert!\b)"
 )
 HELPER_CALL_RE = re.compile(
     r"(?:\b(?:check|verify|assert|require|expect|validate)[A-Z_]\w*\s*\(|\bt\.Helper\s*\()"
@@ -566,6 +566,11 @@ def parse_test_output(output: str) -> dict[str, Any]:
     executed: int | None = None
     skipped = 0
 
+    # Explicit machine-readable count for legitimate custom runners
+    m_custom = re.findall(r"^\s*DEVFLOW_TESTS_EXECUTED\s*=\s*(\d+)\s*$", output, re.M)
+    if m_custom:
+        executed = sum(int(x) for x in m_custom)
+
     # Zero-test hard markers across ecosystems
     zero_markers = [
         re.compile(r"collected 0 items", re.I),
@@ -694,7 +699,14 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         }
         if rc != 0:
             blockers.append({"code": "TEST_COMMAND_FAILED", "exit_code": rc, "cmd": args.run_cmd})
-        if parsed["executed_count"] == 0:
+        if parsed["executed_count"] is None:
+            blockers.append(
+                {
+                    "code": "EXECUTION_COUNT_UNVERIFIED",
+                    "detail": "Test command produced no recognized execution count; use a standard runner summary or emit DEVFLOW_TESTS_EXECUTED=<N> (N > 0).",
+                }
+            )
+        elif parsed["executed_count"] == 0:
             blockers.append(
                 {
                     "code": "ZERO_TESTS_EXECUTED",
@@ -709,6 +721,55 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                     "detail": "Skipped tests are not counted as PASS unless explicitly exempted via --allow-skip.",
                 }
             )
+
+    # Diff range inspection (warnings only on heuristics; hard blocker if git diff itself fails)
+    if base_sha and head_sha:
+        d_rc, d_out, d_err = run_cmd(["git", "diff", f"{base_sha}..{head_sha}"], repo)
+        if d_rc != 0:
+            blockers.append({"code": "GIT_DIFF_FAILED", "detail": d_err.strip()})
+        else:
+            d_stats = analyze_diff_text(d_out)
+            if d_stats["skip_hits"]:
+                warnings.append(
+                    {
+                        "code": "NEW_UNEXEMPTED_SKIP",
+                        "count": len(d_stats["skip_hits"]),
+                        "items": d_stats["skip_hits"][:15],
+                    }
+                )
+            if d_stats["suspect_test_weakening"]:
+                warnings.append(
+                    {
+                        "code": "SUSPECT_TEST_WEAKENING",
+                        "count": len(d_stats["suspect_test_weakening"]),
+                        "items": d_stats["suspect_test_weakening"][:10],
+                    }
+                )
+            d_impl = [f for f in d_stats["touched_files"] if is_impl_file(f)]
+            d_test = [f for f in d_stats["touched_files"] if is_test_file(f)]
+            if d_impl and not d_test:
+                warnings.append(
+                    {
+                        "code": "IMPL_WITHOUT_TEST_CHANGE",
+                        "detail": f"{len(d_impl)} implementation file(s) changed with 0 test files modified.",
+                        "impl_files": d_impl[:15],
+                    }
+                )
+            if d_stats["secret_hits"]:
+                warnings.append(
+                    {
+                        "code": "POSSIBLE_SECRET_IN_DIFF",
+                        "count": len(d_stats["secret_hits"]),
+                        "items": d_stats["secret_hits"][:10],
+                    }
+                )
+    elif not args.base and head_sha:
+        warnings.append(
+            {
+                "code": "DIFF_UNASSESSED",
+                "detail": "No --base ref supplied; diff weakening/skip/secret signals were not assessed (pass --base for formal sign-off).",
+            }
+        )
 
     # Doc cursor hygiene checks (warnings only — never hard-block)
     progress = ledger_repo / "docs/task/progress.md"
