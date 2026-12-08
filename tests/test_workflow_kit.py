@@ -420,38 +420,64 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertEqual(p_ext.returncode, 0, f"AGENTS.md inline Pack failed design check:\n{p_ext.stdout}")
 
     def test_06_historical_replay_50_commits_and_5_sprints(self) -> None:
-        impl_repo = Path.home() / "project" / "artex-baarai"
-        ledger_repo = Path.home() / "project" / "artex"
-        if not (impl_repo / ".git").is_dir() or not (ledger_repo / "docs" / "sprint").is_dir():
-            self.skipTest("EXEMPT: local historical repos not present in this environment")
+        env_impl = os.environ.get("DEVFLOW_REPLAY_IMPL_REPO")
+        env_ledger = os.environ.get("DEVFLOW_REPLAY_LEDGER_REPO")
+        with tempfile.TemporaryDirectory() as td:
+            if env_impl and env_ledger and (Path(env_impl) / ".git").is_dir() and (Path(env_ledger) / "docs" / "sprint").is_dir():
+                impl_repo = Path(env_impl)
+                ledger_repo = Path(env_ledger)
+                sprint_pairs = [
+                    (ledger_repo / "docs" / "sprint" / f"sprint{i}.md", ledger_repo if i < 8 else impl_repo)
+                    for i in range(5, 10)
+                ]
+            else:
+                base = Path(td)
+                impl_repo = base / "impl"
+                ledger_repo = base / "ledger"
+                impl_repo.mkdir()
+                ledger_repo.mkdir()
+                init_git_repo(impl_repo)
+                init_git_repo(ledger_repo)
+                (impl_repo / "src").mkdir()
+                (impl_repo / "tests").mkdir()
+                for idx in range(50):
+                    (impl_repo / "src" / "mod.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+                    (impl_repo / "tests" / "test_mod.py").write_text(
+                        f"from src.mod import VAL\ndef test_val():\n    assert VAL == {idx}\n",
+                        encoding="utf-8",
+                    )
+                    run(["git", "add", "."], impl_repo)
+                    run(["git", "commit", "-q", "-m", f"commit-{idx}"], impl_repo)
+                (ledger_repo / "docs" / "sprint").mkdir(parents=True)
+                sprint_pairs = []
+                for i in range(5, 10):
+                    sf = ledger_repo / "docs" / "sprint" / f"sprint{i}.md"
+                    sf.write_text(
+                        f"# Legacy Sprint {i}\n\n## Goals\n- Refactor module\n- DoD: unit tests pass\n- Rollback: git revert\n",
+                        encoding="utf-8",
+                    )
+                    sprint_pairs.append((sf, impl_repo))
 
-        shas = run(["git", "rev-list", "--max-count=50", "HEAD"], impl_repo).stdout.splitlines()
-        self.assertEqual(len(shas), 50)
-        diff_failures = 0
-        for sha in shas:
-            p = run([sys.executable, str(DEVFLOW_CHECK), "--mode", "diff", "--repo", str(impl_repo), "--head", sha, "--json"])
-            if p.returncode != 0:
-                diff_failures += 1
-        self.assertEqual(diff_failures, 0)
+            shas = run(["git", "rev-list", "--max-count=50", "HEAD"], impl_repo).stdout.splitlines()
+            self.assertEqual(len(shas), 50)
+            diff_failures = 0
+            for sha in shas:
+                p = run([sys.executable, str(DEVFLOW_CHECK), "--mode", "diff", "--repo", str(impl_repo), "--head", sha, "--json"])
+                if p.returncode != 0:
+                    diff_failures += 1
+            self.assertEqual(diff_failures, 0)
 
-        sprint_pairs = [
-            (ledger_repo / "docs" / "sprint" / "sprint5.md", ledger_repo),
-            (ledger_repo / "docs" / "sprint" / "sprint6.md", ledger_repo),
-            (ledger_repo / "docs" / "sprint" / "sprint7.md", ledger_repo),
-            (ledger_repo / "docs" / "sprint" / "sprint8.md", impl_repo),
-            (ledger_repo / "docs" / "sprint" / "sprint9.md", impl_repo),
-        ]
-        design_blocks = 0
-        for sf, target_repo in sprint_pairs:
-            if not sf.is_file():
-                continue
-            p = run([
-                sys.executable, str(DEVFLOW_CHECK), "--mode", "design",
-                "--repo", str(target_repo), "--sprint", str(sf), "--compat-legacy", "--json"
-            ])
-            if p.returncode != 0:
-                design_blocks += 1
-        self.assertEqual(design_blocks, 0)
+            design_blocks = 0
+            for sf, target_repo in sprint_pairs:
+                if not sf.is_file():
+                    continue
+                p = run([
+                    sys.executable, str(DEVFLOW_CHECK), "--mode", "design",
+                    "--repo", str(target_repo), "--sprint", str(sf), "--compat-legacy", "--json"
+                ])
+                if p.returncode != 0:
+                    design_blocks += 1
+            self.assertEqual(design_blocks, 0)
 
     def test_07_box_lint_blank_lines_fail_closed_and_advisory_words(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1035,7 +1061,7 @@ class TestWorkflowKitTierA(unittest.TestCase):
             profile_data = {
                 "script_path": "scripts/live_probe.sh",
                 "script_blob_sha": blob_sha,
-                "allowed_args": ["--mutate", "--extra-check", "--fail-exit"],
+                "allowed_args": [[], ["--mutate"], ["--extra-check"], ["--fail-exit"]],
                 "expected_target": "prod-cluster",
                 "required_checks": ["health", "canary"],
                 "allowed_env_vars": ["PROBE_TARGET", "PROBE_REV"],
@@ -1238,7 +1264,7 @@ class TestWorkflowKitTierA(unittest.TestCase):
                 "elif [ \"$mode\" = 'safe_exact' ]; then\n"
                 "  echo 'Authorization: Bearer redacted'\n"
                 "  echo 'X-API-Key: placeholder'\n"
-                "  echo 'ARTEX_RUNNER_TOKEN=configured'\n"
+                "  echo 'CI_RUNNER_TOKEN=configured'\n"
                 "elif [ \"$mode\" = 'timeout' ]; then\n"
                 "  trap 'echo cleaned > \"${TRAP_MARKER}\"; exit 143' TERM\n"
                 "  sleep 30 &\n"
@@ -1416,10 +1442,13 @@ class TestWorkflowKitTierA(unittest.TestCase):
                 encoding="utf-8",
             )
             (p_repo / ".claude" / "hooks" / "h-gates-stop.sh").write_text(
-                '#!/bin/sh\nexec python3 "$(dirname "$0")/h-gates-stop.py" --mode stop "$@"\n',
+                '#!/bin/sh\n# managed-by: ai-workflow-kit\nexec python3 "$(dirname "$0")/h-gates-stop.py" --mode stop "$@"\n',
                 encoding="utf-8",
             )
-            (p_repo / ".claude" / "hooks" / "h-gates-stop.py").write_text("print('ok')\n", encoding="utf-8")
+            (p_repo / ".claude" / "hooks" / "h-gates-stop.py").write_text(
+                "#!/usr/bin/env python3\n# managed-by: ai-workflow-kit\nprint('ok')\n",
+                encoding="utf-8",
+            )
             run(["git", "add", "."], p_repo)
             run(["git", "commit", "-q", "-m", "hook"], p_repo)
             p_sha = run(["git", "rev-parse", "HEAD"], p_repo).stdout.strip()
@@ -1486,6 +1515,346 @@ class TestWorkflowKitTierA(unittest.TestCase):
         self.assertIn("--release-close", close_tpl)
         self.assertIn("--live-profile", close_tpl)
         self.assertIn("DEVFLOW_LIVE_", close_tpl)
+
+    def test_17_v32_cross_review_13_findings_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            impl = base / "impl"
+            ledger = base / "ledger"
+            impl.mkdir()
+            ledger.mkdir()
+            init_git_repo(impl)
+            init_git_repo(ledger)
+
+            # Finding #12: Tracked file containing glob metacharacters `[id]`
+            (impl / "app" / "tasks" / "[id]").mkdir(parents=True)
+            (impl / "app" / "tasks" / "[id]" / "page.tsx").write_text("export default 1;\n", encoding="utf-8")
+            (impl / "scripts").mkdir()
+            probe = impl / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
+            )
+            os.chmod(probe, 0o755)
+            (impl / "test_app.py").write_text("def test_one():\n    assert 1 == 1\n", encoding="utf-8")
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "base"], impl)
+            base_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+
+            # Add Dockerfile + weakening + secret-with-placeholder-on-line (Finding #9)
+            (impl / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (impl / "test_app.py").write_text(
+                "import pytest\n"
+                "TOKEN = 'AKIA1234567890ABCDEF'  # example comment must NOT mask real AWS key\n"
+                "def test_one():\n    pytest.skip('skip_secret_line_marker')\n    pass\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "deploy + diff"], impl)
+            head_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], impl).stdout.strip()
+
+            # Finding #13: relative --sprint + Type before Tier + design warning propagation
+            (ledger / "docs" / "sprint").mkdir(parents=True)
+            sprint_rel = "docs/sprint/sprint1.md"
+            (ledger / sprint_rel).write_text(
+                "# Sprint 1\nSprint type: engineering / production\n\n"
+                "### Pack: P1 (Type: deploy_gate | Tier: T3)\n"
+                "- **WHY**: deploy\n- **WHAT**: docker\n- **WHERE**: `Dockerfile`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], ledger)
+            run(["git", "commit", "-q", "-m", "ledger"], ledger)
+            ledger_sha = run(["git", "rev-parse", "HEAD"], ledger).stdout.strip()
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["DOCKER_BIN"] = "/usr/bin/docker"
+
+            # Finding #1: Precondition short-circuit on missing live profile & mismatched script blob stops --run-cmd!
+            marker_1a = base / "should_not_run_no_profile"
+            p_1a = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel,
+                "--run-cmd", f"touch {marker_1a} && echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_1a.returncode, 1, p_1a.stdout)
+            b_1a = {b["code"] for b in json.loads(p_1a.stdout)["blockers"]}
+            self.assertIn("MISSING_VERIFIER_LIVE_PROFILE", b_1a)
+            self.assertIn("RUN_SKIPPED_PRECONDITION_FAILED", b_1a)
+            self.assertFalse(marker_1a.exists(), "--run-cmd MUST NOT execute when release live profile is missing")
+
+            bad_blob_profile = base / "bad-blob-profile.json"
+            bad_blob_profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": "0" * 40,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV"],
+            }), encoding="utf-8")
+            marker_1b = base / "should_not_run_bad_blob"
+            p_1b = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(bad_blob_profile),
+                "--run-cmd", f"touch {marker_1b} && echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_1b.returncode, 1, p_1b.stdout)
+            b_1b = {b["code"] for b in json.loads(p_1b.stdout)["blockers"]}
+            self.assertIn("LIVE_SCRIPT_BLOB_MISMATCH", b_1b)
+            self.assertIn("RUN_SKIPPED_PRECONDITION_FAILED", b_1b)
+            self.assertFalse(marker_1b.exists(), "--run-cmd MUST NOT execute when live script blob SHA mismatches")
+
+            # Finding #2: Exact flat allowed_args sequence & omitted allowed_env_vars fail-closed
+            flat_profile = base / "flat-profile.json"
+            flat_profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": ["--a", "--b"],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+            }), encoding="utf-8")
+            for bad_cli in (
+                [],
+                ["--live-arg", "--a"],
+                ["--live-arg", "--b", "--live-arg", "--a"],
+                ["--live-arg", "--a", "--live-arg", "--b", "--live-env-pass", "DOCKER_BIN"],
+            ):
+                p_2 = run([
+                    sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                    "--repo", str(impl), "--ledger-repo", str(ledger),
+                    "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                    "--sprint", sprint_rel, "--live-profile", str(flat_profile), *bad_cli,
+                    "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+                ], env=env_ok)
+                self.assertEqual(p_2.returncode, 1, f"Expected LIVE_PROFILE_CONFLICT for {bad_cli}: {p_2.stdout}")
+                self.assertIn("LIVE_PROFILE_CONFLICT", {b["code"] for b in json.loads(p_2.stdout)["blockers"]})
+
+            # Finding #2b: list[list[str]] without [] rejects empty argv
+            list_profile = base / "list-profile.json"
+            list_profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [["--only"]],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV"],
+            }), encoding="utf-8")
+            p_2b = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(list_profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_2b.returncode, 1, p_2b.stdout)
+            self.assertIn("LIVE_PROFILE_CONFLICT", {b["code"] for b in json.loads(p_2b.stdout)["blockers"]})
+
+            # Finding #3: Exact 40-char expected-head/ledger-head under --release-close (rejects HEAD / short prefix)
+            good_profile = base / "good-profile.json"
+            good_profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV"],
+            }), encoding="utf-8")
+            p_3a = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", "HEAD", "--expected-ledger-head", ledger_sha[:12],
+                "--sprint", sprint_rel, "--live-profile", str(good_profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_3a.returncode, 1, p_3a.stdout)
+            b_3a = {b["code"] for b in json.loads(p_3a.stdout)["blockers"]}
+            self.assertIn("STALE_OR_MISMATCHED_SHA", b_3a)
+            self.assertIn("MISSING_OR_MISMATCHED_LEDGER_HEAD", b_3a)
+
+            # Finding #3b: Post-run recheck catches worktree dirtying during --run-cmd (even with no --live-script)
+            p_3b = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(impl), "--expected-head", head_sha,
+                "--run-cmd", "echo dirty > stray_after_run.txt && echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_3b.returncode, 1, p_3b.stdout)
+            self.assertIn("POST_RUN_WORKTREE_DIRTY", {b["code"] for b in json.loads(p_3b.stdout)["blockers"]})
+            (impl / "stray_after_run.txt").unlink()
+
+            # Finding #9 + #12 + #13: Valid release close PASSES with [id] file, relative --sprint, Type|Tier, sanitized diff warnings, design warnings propagated
+            p_good = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(good_profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_good.returncode, 0, p_good.stdout)
+            d_good = json.loads(p_good.stdout)
+            self.assertTrue(d_good["formal_release_bound"])
+            w_by_code = {w["code"]: w for w in d_good["warnings"]}
+            self.assertIn("WARN_AMBIGUOUS_SPRINT_TYPE", w_by_code)
+            self.assertIn("POSSIBLE_SECRET_IN_DIFF", w_by_code)
+            self.assertNotIn("AKIA1234567890ABCDEF", p_good.stdout)
+            self.assertNotIn("AKIA...", p_good.stdout)
+            self.assertNotIn("skip_secret_line_marker", p_good.stdout)
+            for item in w_by_code["POSSIBLE_SECRET_IN_DIFF"]["items"]:
+                self.assertNotIn("sample", item)
+            for item in w_by_code["NEW_UNEXEMPTED_SKIP"]["items"]:
+                self.assertNotIn("line", item)
+            for item in w_by_code["SUSPECT_TEST_WEAKENING"]["items"]:
+                self.assertNotIn("added_sample", item)
+                self.assertIsInstance(item["removed_assertions"], int)
+
+            # Finding #4: --compat-legacy MUST NOT suppress T4 on sprint with explicit Tier: T3
+            p_4 = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--compat-legacy",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_4.returncode, 1, p_4.stdout)
+            d_4 = json.loads(p_4.stdout)
+            self.assertIn("T4_T3_DEPLOY_MANIFEST_DIFF", d_4["live_required_reasons"])
+            self.assertIn("MISSING_LIVE_VERIFICATION", {b["code"] for b in d_4["blockers"]})
+
+            # Finding #5: Dot-prefixed .claude/ in ledger dirty check + deleted tracked governance file + dual-repo impl governance pinning
+            (impl / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+            run(["git", "add", ".gitignore"], impl)
+            run(["git", "commit", "-q", "-m", "ignore claude in impl"], impl)
+            head_sha2 = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+            env_ok["PROBE_REV"] = head_sha2
+            (impl / ".claude").mkdir()
+            (impl / ".claude" / "settings.json").write_text('{"hooks":{}}\n', encoding="utf-8")
+            p_5a = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--expected-head", head_sha2, "--expected-ledger-head", ledger_sha,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_5a.returncode, 1, p_5a.stdout)
+            self.assertIn("UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", {b["code"] for b in json.loads(p_5a.stdout)["blockers"]})
+            (impl / ".claude" / "settings.json").unlink()
+
+            # Ledger dirty .claude/ must trigger DIRTY_LEDGER_WORKTREE (not stripped by lstrip("./"))
+            (ledger / ".claude").mkdir()
+            (ledger / ".claude" / "settings.json").write_text('{"hooks":{}}\n', encoding="utf-8")
+            p_5b = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--expected-head", head_sha2, "--expected-ledger-head", ledger_sha,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_5b.returncode, 1, p_5b.stdout)
+            self.assertIn("DIRTY_LEDGER_WORKTREE", {b["code"] for b in json.loads(p_5b.stdout)["blockers"]})
+            (ledger / ".claude" / "settings.json").unlink()
+
+            # Finding #6: Substring `h-gates-stop` in non-canonical path must NOT bypass UNDECLARED_HOOK_GOVERNANCE_INPUTS + symlink cycle safety + unsupported shell wrapper command fails closed
+            h_repo = base / "hook_sec"
+            h_repo.mkdir()
+            init_git_repo(h_repo)
+            (h_repo / "scripts").mkdir()
+            (h_repo / "scripts" / "evil-h-gates-stop.py").write_text("print('evil')\n", encoding="utf-8")
+            (h_repo / ".claude" / "hooks").mkdir(parents=True)
+            (h_repo / ".claude" / "settings.json").write_text(
+                '{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"python3 scripts/evil-h-gates-stop.py"}]}]}}\n',
+                encoding="utf-8",
+            )
+            os.symlink("..", h_repo / ".claude" / "cycle_link")
+            run(["git", "add", "."], h_repo)
+            run(["git", "commit", "-q", "-m", "fake h-gates-stop + cycle"], h_repo)
+            h_sha = run(["git", "rev-parse", "HEAD"], h_repo).stdout.strip()
+            p_6a = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(h_repo), "--expected-head", h_sha,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ])
+            self.assertEqual(p_6a.returncode, 1, p_6a.stdout)
+            self.assertIn("UNDECLARED_HOOK_GOVERNANCE_INPUTS", {b["code"] for b in json.loads(p_6a.stdout)["blockers"]})
+
+            # Shell wrapper with unsupported command (`curl ...`) must fail closed with UNRESOLVABLE_GOVERNANCE_REF
+            (h_repo / ".claude" / "hooks" / "wrap.sh").write_text("#!/bin/sh\ncurl http://example.invalid\n", encoding="utf-8")
+            (h_repo / ".claude" / "governance-inputs.json").write_text('{"paths":[]}\n', encoding="utf-8")
+            run(["git", "add", "."], h_repo)
+            run(["git", "commit", "-q", "-m", "bad wrapper"], h_repo)
+            h_sha2 = run(["git", "rev-parse", "HEAD"], h_repo).stdout.strip()
+            p_6b = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(h_repo), "--expected-head", h_sha2,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ])
+            self.assertEqual(p_6b.returncode, 1, p_6b.stdout)
+            self.assertIn("UNRESOLVABLE_GOVERNANCE_REF", {b["code"] for b in json.loads(p_6b.stdout)["blockers"]})
+
+            # Finding #5c: Deleted tracked governance file MUST be caught (never silently skipped)
+            (ledger / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            run(["git", "add", "AGENTS.md"], ledger)
+            run(["git", "commit", "-q", "-m", "add AGENTS"], ledger)
+            ledger_sha2 = run(["git", "rev-parse", "HEAD"], ledger).stdout.strip()
+            (ledger / "AGENTS.md").unlink()
+            p_5c = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--expected-head", head_sha2, "--expected-ledger-head", ledger_sha2,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_5c.returncode, 1, p_5c.stdout)
+            b_5c = {b["code"] for b in json.loads(p_5c.stdout)["blockers"]}
+            self.assertIn("UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", b_5c)
+            run(["git", "checkout", "--", "AGENTS.md"], ledger)
+
+            # Finding #7 + #8: _verify_ro_snapshot_isolation (parent & nested mount check) + _safe_rmtree (no symlink chmod)
+            import importlib.util
+            from unittest import mock
+            spec = importlib.util.spec_from_file_location("devflow_check_mod", str(DEVFLOW_CHECK))
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            ro_snap = base / "ro_snap"
+            (ro_snap / "nested").mkdir(parents=True)
+            st_ro = getattr(os, "ST_RDONLY", 1)
+            fake_ro = type("VFS", (), {"f_flag": st_ro})()
+            fake_rw = type("VFS", (), {"f_flag": 0})()
+            # Writable parent MUST fail even if snapshot root & nested are ST_RDONLY
+            with mock.patch.object(os, "statvfs", side_effect=lambda p: fake_rw if Path(p).resolve() == base.resolve() else fake_ro):
+                self.assertFalse(mod._verify_ro_snapshot_isolation(ro_snap))
+            # Writable nested mount MUST fail even if parent & snapshot root are ST_RDONLY
+            with mock.patch.object(os, "statvfs", side_effect=lambda p: fake_rw if Path(p).resolve() == (ro_snap / "nested").resolve() else fake_ro):
+                self.assertFalse(mod._verify_ro_snapshot_isolation(ro_snap))
+            # All ST_RDONLY (parent + root + nested) -> True
+            with mock.patch.object(os, "statvfs", return_value=fake_ro):
+                self.assertTrue(mod._verify_ro_snapshot_isolation(ro_snap))
+
+            ext_dir = base / "ext_target_dir"
+            ext_dir.mkdir()
+            os.chmod(ext_dir, 0o555)
+            snap_tmp = base / "snap_rm_test"
+            snap_tmp.mkdir()
+            os.symlink(str(ext_dir), snap_tmp / "link_to_ext")
+            try:
+                mod._safe_rmtree(snap_tmp)
+                self.assertEqual(os.stat(ext_dir).st_mode & 0o777, 0o555, "_safe_rmtree must NOT chmod symlink targets")
+            finally:
+                os.chmod(ext_dir, 0o700)
+
+            # Finding #11: Process-group timeout escalation polls os.killpg(pid, 0) until deadline then SIGKILLs
+            src_text = DEVFLOW_CHECK.read_text(encoding="utf-8")
+            self.assertIn("os.killpg(proc.pid, 0)", src_text)
+            self.assertIn("time.monotonic()", src_text)
 
 
 if __name__ == "__main__":
