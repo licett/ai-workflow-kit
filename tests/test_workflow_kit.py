@@ -2295,6 +2295,164 @@ class TestWorkflowKitTierA(unittest.TestCase):
             # Confirm devflow_check's git cat-file --batch uses --no-replace-objects
             self.assertIn("--no-replace-objects", DEVFLOW_CHECK.read_text(encoding="utf-8"))
 
+    def test_20_v32_round4_final_4_findings_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            impl = base / "impl"
+            ledger = base / "ledger"
+            impl.mkdir()
+            ledger.mkdir()
+            init_git_repo(impl)
+            init_git_repo(ledger)
+
+            live_marker = base / "live_ran_r4"
+            (impl / "scripts").mkdir()
+            probe = impl / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "if [ -n \"${LIVE_MARKER:-}\" ]; then echo ran > \"${LIVE_MARKER}\"; fi\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
+            )
+            os.chmod(probe, 0o755)
+            (impl / "app.py").write_text("x = 1\n", encoding="utf-8")
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "base"], impl)
+            base_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+
+            (impl / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            run(["git", "add", "Dockerfile"], impl)
+            run(["git", "commit", "-q", "-m", "add dockerfile"], impl)
+            head_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+            head_tree_sha = run(["git", "rev-parse", "HEAD^{tree}"], impl).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], impl).stdout.strip()
+
+            # Dual-repo sprint doc OUTSIDE docs/ (plans/sprint99.md) for Finding #2
+            (ledger / "plans").mkdir()
+            sprint_outside = "plans/sprint99.md"
+            (ledger / sprint_outside).write_text(
+                "# Sprint 99\nSprint type: engineering\n\n"
+                "### Pack: P1 (Tier: T3)\n"
+                "- **WHY**: deploy\n- **WHAT**: docker\n- **WHERE**: `Dockerfile`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            # Conflicting sprint doc with BOTH production and research_only for Finding #4
+            (ledger / "docs" / "sprint").mkdir(parents=True)
+            sprint_conflict = "docs/sprint/sprint_conflict.md"
+            (ledger / sprint_conflict).write_text(
+                "# Sprint Conflict\n"
+                "Sprint Type: production\n"
+                "- Sprint Type: research_only\n\n"
+                "### Pack: P1 (Tier: T2)\n"
+                "- **WHY**: change\n- **WHAT**: app\n- **WHERE**: `app.py`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: unit\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], ledger)
+            run(["git", "commit", "-q", "-m", "ledger"], ledger)
+            ledger_sha = run(["git", "rev-parse", "HEAD"], ledger).stdout.strip()
+
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV", "LIVE_MARKER"],
+            }), encoding="utf-8")
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["LIVE_MARKER"] = str(live_marker)
+
+            # Finding #1a: Go transcript with BOTH PASS and FAIL while shell pipeline exits 0 -> FAILED_TESTS_IN_OUTPUT & no live dispatch
+            p_fail_pipe = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_outside, "--live-profile", str(profile),
+                "--run-cmd",
+                "printf '=== RUN TestA\\n--- PASS: TestA (0.00s)\\n=== RUN TestB\\n--- FAIL: TestB (0.00s)\\nFAIL\\texample.com/pkg\\t0.01s\\n'",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_fail_pipe.returncode, 1, p_fail_pipe.stdout)
+            b_fail_pipe = {b["code"] for b in json.loads(p_fail_pipe.stdout)["blockers"]}
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", b_fail_pipe)
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_fail_pipe)
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run when test output reports FAIL")
+
+            # Finding #1b: Skip-only Go transcript with --allow-skip -> ZERO_NON_SKIPPED_TESTS_EXECUTED & no live dispatch
+            p_skiponly = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close", "--allow-skip",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_outside, "--live-profile", str(profile),
+                "--run-cmd",
+                "printf '=== RUN TestA\\n--- SKIP: TestA (0.00s)\\nPASS\\nok example.com/pkg 0.01s\\n'",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_skiponly.returncode, 1, p_skiponly.stdout)
+            b_skiponly = {b["code"] for b in json.loads(p_skiponly.stdout)["blockers"]}
+            self.assertIn("ZERO_NON_SKIPPED_TESTS_EXECUTED", b_skiponly)
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_skiponly)
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run on skip-only test output")
+
+            # Finding #2: --run-cmd deletes dual-repo sprint doc outside docs/ (`plans/sprint99.md`) -> blocked BEFORE live dispatch
+            p_del_sprint = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_outside, "--live-profile", str(profile),
+                "--run-cmd", f"rm -f {shlex.quote(str(ledger / sprint_outside))} && echo DEVFLOW_TESTS_EXECUTED=1",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_del_sprint.returncode, 1, p_del_sprint.stdout)
+            b_del = {b["code"] for b in json.loads(p_del_sprint.stdout)["blockers"]}
+            self.assertTrue(
+                "DIRTY_LEDGER_WORKTREE" in b_del or "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT" in b_del,
+                f"Expected governance deletion blocker, got {b_del}",
+            )
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_del)
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run after sprint doc outside docs/ is deleted")
+            run(["git", "checkout", "--", sprint_outside], ledger)
+
+            # Finding #3: Tree SHA (`HEAD^{tree}`) passed as --base -> INVALID_BASE_REF
+            p_tree = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", head_tree_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_outside, "--live-profile", str(profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_tree.returncode, 1, p_tree.stdout)
+            self.assertIn("INVALID_BASE_REF", {b["code"] for b in json.loads(p_tree.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # Finding #4: Conflicting `Sprint Type: production` + `Sprint Type: research_only` preserves T2 AND blocks --release-close
+            p_conf = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_conflict,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_conf.returncode, 1, p_conf.stdout)
+            d_conf = json.loads(p_conf.stdout)
+            self.assertIn("T2_SPRINT_TYPE_PRODUCTION", d_conf["live_required_reasons"])
+            b_conf = {b["code"] for b in d_conf["blockers"]}
+            self.assertIn("AMBIGUOUS_SPRINT_TYPE_CONFLICT", b_conf)
+            self.assertIn("MISSING_LIVE_VERIFICATION", b_conf)
+
 
 if __name__ == "__main__":
     unittest.main()

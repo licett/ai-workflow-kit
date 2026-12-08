@@ -504,8 +504,8 @@ def _strip_paren_note(val: str) -> str:
     return val.replace("*", "").replace("`", "").strip()
 
 
-def parse_sprint_type(sprint_text: str) -> tuple[str | None, bool, str | None]:
-    """Scan all `Sprint type` occurrences outside fences; return (concrete_type, is_ambiguous, detail)."""
+def parse_sprint_type_info(sprint_text: str) -> dict[str, Any]:
+    """Scan all `Sprint type` occurrences outside fences; preserve all concrete types & conflict state."""
     rx = re.compile(r"^(?:[-*+]\s*)?(?:\*\*)?Sprint\s+type(?:\*\*)?\s*[:：]\s*(.*)$", re.I)
     concrete: set[str] = set()
     saw_placeholder = False
@@ -534,13 +534,44 @@ def parse_sprint_type(sprint_text: str) -> tuple[str | None, bool, str | None]:
         else:
             saw_empty = True
 
+    sorted_concrete = sorted(concrete)
     if len(concrete) == 1:
-        return next(iter(concrete)), False, None
+        return {
+            "sprint_type": sorted_concrete[0],
+            "concrete_types": sorted_concrete,
+            "has_conflict": False,
+            "is_ambiguous": False,
+            "detail": None,
+        }
     if len(concrete) > 1:
-        return None, True, f"conflicting Sprint type values: {sorted(concrete)}"
+        return {
+            "sprint_type": None,
+            "concrete_types": sorted_concrete,
+            "has_conflict": True,
+            "is_ambiguous": True,
+            "detail": f"conflicting Sprint type values: {sorted_concrete}",
+        }
     if saw_placeholder or saw_empty:
-        return None, True, "no single concrete Sprint type declared (placeholder/empty only)"
-    return None, False, None
+        return {
+            "sprint_type": None,
+            "concrete_types": [],
+            "has_conflict": False,
+            "is_ambiguous": True,
+            "detail": "no single concrete Sprint type declared (placeholder/empty only)",
+        }
+    return {
+        "sprint_type": None,
+        "concrete_types": [],
+        "has_conflict": False,
+        "is_ambiguous": False,
+        "detail": None,
+    }
+
+
+def parse_sprint_type(sprint_text: str) -> tuple[str | None, bool, str | None]:
+    """Scan all `Sprint type` occurrences outside fences; return (concrete_type, is_ambiguous, detail)."""
+    info = parse_sprint_type_info(sprint_text)
+    return info["sprint_type"], info["is_ambiguous"], info["detail"]
 
 
 def parse_pack_type(header: str, body_lines: list[str]) -> str | None:
@@ -665,12 +696,13 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
 
     packs = extract_pack_blocks(text)
     compat_legacy = bool(getattr(args, "compat_legacy", False))
-    sprint_type, sprint_type_ambig, sprint_type_detail = parse_sprint_type(text)
-    if sprint_type_ambig:
+    st_info = parse_sprint_type_info(text)
+    sprint_type = st_info["sprint_type"]
+    if st_info["is_ambiguous"]:
         warnings.append(
             {
                 "code": "WARN_AMBIGUOUS_SPRINT_TYPE",
-                "detail": sprint_type_detail or "Ambiguous or conflicting Sprint type declaration.",
+                "detail": st_info["detail"] or "Ambiguous or conflicting Sprint type declaration.",
             }
         )
 
@@ -736,6 +768,8 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
         "sprint": str(sprint_path),
         "compat_legacy": compat_legacy,
         "sprint_type": sprint_type,
+        "sprint_types_declared": st_info["concrete_types"],
+        "sprint_type_conflict": st_info["has_conflict"],
         "checked_existing_paths": len(candidates),
         "skipped_new_paths": len(skipped_new),
         "pack_count": len(packs),
@@ -1021,9 +1055,25 @@ def parse_test_output(output: str) -> dict[str, Any]:
     if skipped == 0 and re.search(r"(?:^\s*---\s+SKIP:|\bSKIPPED\b|\(\s*skipped=\d+\s*\))", output, re.M):
         skipped = 1
 
+    # Failure detection across Go / pytest / cargo / vitest / jest / unittest / node --test / TAP
+    go_fail_tests = len(re.findall(r"^\s*---\s+FAIL:", output, re.M))
+    go_fail_pkgs = len(re.findall(r"^FAIL\s+\S+", output, re.M))
+    go_failed = max(go_fail_tests, go_fail_pkgs)
+    word_failed = sum(int(x) for x in re.findall(r"\b([1-9]\d*)\s+failed\b", output))
+    unit_failed = 0
+    for um in re.finditer(r"FAILED\s*\(([^)]+)\)", output):
+        unit_failed += sum(int(x) for x in re.findall(r"(?:failures|errors)=([1-9]\d*)", um.group(1)))
+    node_failed = sum(int(x) for x in re.findall(r"^\s*ℹ\s+fail\s+([1-9]\d*)\s*$", output, re.M))
+    tap_failed = len(re.findall(r"^\s*not ok\b", output, re.M))
+    failed_count = go_failed + word_failed + unit_failed + node_failed + tap_failed
+
+    non_skipped_executed = max(0, executed - skipped) if executed is not None else None
+
     return {
         "executed_count": executed,
         "skipped_count": skipped,
+        "failed_count": failed_count,
+        "non_skipped_executed": non_skipped_executed,
         "go_cached": go_cached,
         "go_nonverbose_fallback": go_nonverbose_fallback,
     }
@@ -1390,6 +1440,7 @@ def check_active_governance(
     is_separate_ledger: bool,
     blockers: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
+    pinned_sprint_rel: str | None = None,
 ) -> dict[str, Any]:
     """A1.3: Active governance scope dirty check + loaded/hook input pinning."""
     gov_root = gov_repo.resolve()
@@ -1414,8 +1465,10 @@ def check_active_governance(
         if cand.exists() or cand.is_symlink():
             pinned_files.append(cand)
 
-    sprint_rel_in_gov: str | None = None
-    if sprint_path is not None:
+    sprint_rel_in_gov: str | None = pinned_sprint_rel
+    if pinned_sprint_rel is not None:
+        pinned_files.append(gov_root / pinned_sprint_rel)
+    elif sprint_path is not None:
         try:
             s_res = sprint_path.resolve(strict=True)
             if _path_is_within(s_res, gov_root):
@@ -1713,6 +1766,7 @@ def check_active_governance(
         "dirty_files": dirty_total,
         "pinned_count": len(pinned_files),
         "h_gates_active": h_gates_active,
+        "sprint_rel_in_gov": sprint_rel_in_gov,
     }
 
 
@@ -2635,7 +2689,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
 
     base_sha = None
     if args.base:
-        base_sha = git_rev_parse(repo, args.base)
+        base_sha = git_rev_parse(repo, f"{args.base}^{{commit}}")
         if not base_sha:
             blockers.append({"code": "INVALID_BASE_REF", "base": args.base})
     elif release_close:
@@ -2661,6 +2715,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
 
     # Resolve relative --sprint against sprint_owner_repo before CWD fallback & pin-verify
     sprint_path: Path | None = None
+    pinned_sprint_rel: str | None = None
     sprint_owner_repo = ledger_repo if is_dual_repo else repo
     sprint_owner_head = ledger_head if is_dual_repo else head_sha
     if args.sprint:
@@ -2671,7 +2726,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         else:
             sprint_path = raw_sprint
         if sprint_owner_head:
-            s_err, _ = _verify_pinned_file(sprint_owner_repo, sprint_owner_head, sprint_path)
+            s_err, verified_rel = _verify_pinned_file(sprint_owner_repo, sprint_owner_head, sprint_path)
             if s_err is not None:
                 blockers.append(
                     {
@@ -2679,6 +2734,8 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                         "detail": f"--sprint must reside inside {sprint_owner_repo} and match its tracked blob in HEAD.",
                     }
                 )
+            else:
+                pinned_sprint_rel = verified_rel
     elif release_close:
         blockers.append(
             {
@@ -2695,7 +2752,10 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         is_separate_ledger=is_dual_repo,
         blockers=blockers,
         warnings=warnings,
+        pinned_sprint_rel=pinned_sprint_rel,
     )
+    if pinned_sprint_rel is None:
+        pinned_sprint_rel = gov_info.get("sprint_rel_in_gov")
     if is_dual_repo:
         check_active_governance(
             gov_repo=repo,
@@ -2826,6 +2886,16 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
             warnings.append(w)
 
     sprint_type = design_res.get("sprint_type") if design_res else None
+    declared_sprint_types = design_res.get("sprint_types_declared", []) if design_res else []
+    sprint_type_conflict = bool(design_res.get("sprint_type_conflict", False)) if design_res else False
+    if release_close and sprint_type_conflict:
+        blockers.append(
+            {
+                "code": "AMBIGUOUS_SPRINT_TYPE_CONFLICT",
+                "declared": declared_sprint_types,
+                "detail": "Conflicting concrete Sprint type declarations are forbidden under --release-close.",
+            }
+        )
     packs_meta = design_res.get("packs", []) if design_res else []
     has_deploy_pack_type = any(p.get("pack_type") in ("deploy_gate", "production_change") for p in packs_meta)
     has_t3_non_research = any(p.get("tier") == "T3" and p.get("pack_type") != "research_only" for p in packs_meta)
@@ -2834,7 +2904,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
     live_reasons: list[str] = []
     if args.require_live or args.live_profile:
         live_reasons.append("T1_EXPLICIT_REQUIRE_OR_PROFILE")
-    if sprint_type == "production":
+    if sprint_type == "production" or "production" in declared_sprint_types:
         live_reasons.append("T2_SPRINT_TYPE_PRODUCTION")
     if has_deploy_pack_type:
         live_reasons.append("T3_DEPLOY_OR_PROD_PACK_TYPE")
@@ -2939,6 +3009,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
             is_separate_ledger=False,
             blockers=post_gov_blockers,
             warnings=post_gov_warnings,
+            pinned_sprint_rel=None if is_dual_repo else pinned_sprint_rel,
         )
         if is_dual_repo and ledger_head:
             if git_rev_parse(ledger_repo, "HEAD") != ledger_head and "POST_RUN_LEDGER_HEAD_CHANGED" not in existing_codes:
@@ -2955,6 +3026,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 is_separate_ledger=True,
                 blockers=post_gov_blockers,
                 warnings=post_gov_warnings,
+                pinned_sprint_rel=pinned_sprint_rel,
             )
         for pb in post_gov_blockers:
             if pb["code"] not in existing_codes:
@@ -2998,18 +3070,31 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     effective_executed = None
                     go_release_blocked = True
+            effective_non_skipped = (
+                max(0, effective_executed - parsed["skipped_count"]) if effective_executed is not None else None
+            )
             rerun_evidence = {
                 "cmd_sha256": cmd_sha256,
                 "bound_head_sha": head_sha,
                 "exit_code": rc,
                 "executed_count": effective_executed,
                 "skipped_count": parsed["skipped_count"],
+                "failed_count": parsed["failed_count"],
+                "non_skipped_executed": effective_non_skipped,
             }
             test_secret_types = scan_runtime_secrets(combined)
             if test_secret_types:
                 blockers.append({"code": "SECRET_IN_TEST_OUTPUT", "types": test_secret_types})
             if rc != 0:
                 blockers.append({"code": "TEST_COMMAND_FAILED", "exit_code": rc, "cmd_sha256": cmd_sha256})
+            if parsed["failed_count"] > 0:
+                blockers.append(
+                    {
+                        "code": "FAILED_TESTS_IN_OUTPUT",
+                        "failed_count": parsed["failed_count"],
+                        "detail": "Test output reported failing test(s) even if command exit code was 0.",
+                    }
+                )
             if effective_executed is None:
                 blockers.append(
                     {
@@ -3024,6 +3109,13 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                         "detail": "Test command exited 0 but executed 0 tests.",
                     }
                 )
+            elif effective_non_skipped == 0:
+                blockers.append(
+                    {
+                        "code": "ZERO_NON_SKIPPED_TESTS_EXECUTED",
+                        "detail": "All executed tests were skipped; at least 1 non-skipped test must execute.",
+                    }
+                )
             if parsed["skipped_count"] > 0 and not args.allow_skip:
                 blockers.append(
                     {
@@ -3034,10 +3126,13 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 )
             rerun_passed = (
                 rc == 0
+                and parsed["failed_count"] == 0
                 and not test_secret_types
                 and not go_release_blocked
                 and effective_executed is not None
                 and effective_executed > 0
+                and effective_non_skipped is not None
+                and effective_non_skipped > 0
                 and (parsed["skipped_count"] == 0 or bool(args.allow_skip))
             )
             # Recheck BOTH repos IMMEDIATELY after --run-cmd and BEFORE dispatching --live-script
