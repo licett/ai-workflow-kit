@@ -42,8 +42,12 @@ Output strictly in [P0|P1|P2|P3][0.00-1.00] format with verified file:line, impa
   3. Can failure leave orphan state (DB rows, containers, files, leaked connections/locks)?
   4. Are there alternate entrypoints exposing the same logic?
   5. Is error handling consistent across middleware/app/transport layers?
-- **Mandatory Checks**: Inspect every `[SUSPECT_TEST_WEAKENING]` hunk and `NEW_UNEXEMPTED_SKIP` from `devflow_check.py --mode diff`. Verify assembly/runtime parity (source HEAD vs built binary/image vs live behavior), rollback feasibility, and non-author 0-SKIP test re-execution on `candidate_sha`.
+- **Mandatory Checks**: Inspect every `[SUSPECT_TEST_WEAKENING]` hunk and `NEW_UNEXEMPTED_SKIP` from `devflow_check.py --mode diff`. Apply **Seam-First Veto**: verify (a) Config/Deploy ↔ Binary key parity & fail-fast, (b) Producer ↔ Consumer real wire-format round-trip (rejecting dual-sided mocks), and (c) Golden-Path live artifact smoke. Verify assembly/runtime parity (source HEAD vs built binary/image vs live behavior), rollback feasibility, and non-author 0-SKIP test re-execution on `candidate_sha`.
 - **Veto**: `Block` overrides all other experts; must specify exact missing proof/command to lift the block.
+
+## Round 3+ `Repro-or-Pivot` Rule
+- **Orchestrator / Author Loop Rule**: Before opening Round 3 on any deployable diff, the main session/author runs a Golden-Path live smoke — **unless an open documented P0 security/isolation hold makes exercising the affected path unsafe, in which case reopen review directly without live execution**.
+- **Read-Only Expert Rule (Round 3+)**: New `P0/P1` findings on *unchanged* code must attach a failing test snippet, a safe reproduction sequence, or concrete source/configuration evidence identifying the reachable path, violated invariant, and blast radius. Regressions introduced by the prior round's fix remain unrestricted. Speculative claims lacking both reproduction and concrete reachability cap at `Likely valid (<= P2)`. A credible unresolved P0 security/isolation hold retains the release block until verified or refuted — a passing smoke test never clears an independent security hold.
 
 ---
 
@@ -52,7 +56,7 @@ Output strictly in [P0|P1|P2|P3][0.00-1.00] format with verified file:line, impa
 2. **Verify every cited `file:line`**: read actual source lines before promoting any finding to `Confirmed`.
 3. **Classify**:
    - `Confirmed`: verified source evidence + reverse-hypothesis survived; QA `Block` auto-promotes.
-   - `Likely valid`: source plausible, runtime proof needed (never `P1+`).
+   - `Likely valid`: source plausible, runtime proof needed (never `P1+` except a documented P0 security/isolation hold pending safe verification; separate impact severity from evidence confidence).
    - `Disputed`: concrete source/convention counter-evidence disproves claim.
    - `Impractical`: valid observation, fix cost exceeds benefit (log as tech debt).
 

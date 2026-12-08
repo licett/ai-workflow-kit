@@ -18,24 +18,22 @@ Issue a verifiable closeout verdict (`Complete` / `Partial` / `Blocked`) backed 
 - Identify repository topology: single repo vs **dual-repo** (separate decision/ledger repo and implementation repo). Record branch, resolved immutable `base_sha`, `candidate_sha`, and baseline tag for each repo.
 
 ### Step 2: Mandatory mechanical closeout gate (Non-Author Re-Execution)
-Execute the closeout checker directly against the implementation repo with the project's native acceptance test command (never infer test pass from `closeout.md` or commit messages):
+Run the closeout checker against the implementation repo with the native test command (never infer pass from prose):
 ```bash
 python3 ~/.claude/skills/sprint-close-auditor/scripts/devflow_check.py \
-  --mode close \
-  --repo <impl_repo> \
-  [--ledger-repo <ledger_repo>] \
-  --base <base_sha> \
-  --expected-head <candidate_sha> \
-  --sprint docs/sprint/sprintN.md \
+  --mode close --release-close --repo <impl_repo> \
+  [--ledger-repo <ledger_repo> --expected-ledger-head <ledger_sha>] \
+  --base <base_sha> --expected-head <candidate_sha> \
+  --sprint docs/sprint/sprintN.md [--live-profile <profile.json>] \
   --run-cmd "<native_test_cmd>"
 ```
-**Hard blockers (`exit 1` -> verdict strictly capped at `Partial` or `Blocked`)**:
-- Dirty working tree (implementation or ledger repo)
-- `HEAD != expected candidate_sha` (stale or mismatched SHA)
-- Missing `--run-cmd`, non-zero exit code, `0` tests executed, or unexempted `SKIP` in test output
-- Explicitly declared existing file missing in sprint spec
+**Hard blockers (`exit 1` -> verdict capped at `Partial`/`Blocked`)**:
+- Dirty tree (impl repo, or active/loaded governance scope in ledger repo)
+- `HEAD != expected candidate_sha`, missing `--run-cmd`, non-zero exit, `0` tests, or unexempted `SKIP`
+- Declared existing file missing in sprint spec
+- Formal `Complete` requires `--release-close` (`--sprint`, `--base`, `--expected-head`, dual-repo `--expected-ledger-head`); deploy/production sprints require verifier-bound `--live-profile` + `--live-script` passing exact checks & target (airgapped sandboxes cap at `Partial`, never `Complete` from prose or unsigned files).
 
-*(Progress/pitfalls line-count checks emit warnings only; never let doc-length warnings trigger destructive deletion of context.)*
+*(Doc line-count checks emit warnings only; never delete context for length warnings.)*
 
 ### Step 3: Code, runtime & build parity reconciliation
 1. Enumerate every sprint Pack and DoD item; verify code evidence (`file:line`) and test evidence against reality—flag doc/code drift.

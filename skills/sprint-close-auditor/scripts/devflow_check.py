@@ -13,14 +13,62 @@ Strict mode isolation:
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import hashlib
+import io
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 
+
+LIVE_SIGTERM_GRACE_SECONDS = 35
+LIVE_MINIMAL_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+INJECTION_ENV_EXACT = frozenset(
+    {
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+    }
+)
+INJECTION_ENV_PREFIXES = ("DYLD_",)
+RUN_CMD_TOOLCHAIN_ENV = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "GOPATH",
+        "GOMODCACHE",
+        "GOCACHE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "VIRTUAL_ENV",
+        "NODE_PATH",
+        "USER",
+        "LOGNAME",
+        "TERM",
+        "SYSTEMROOT",
+    }
+)
 
 SKIP_LINE_RE = re.compile(
     r"(?:\bt\.Skip(?:Now|f)?\s*\(|pytest\.skip\s*\(|@pytest\.mark\.skip\b|"
@@ -48,10 +96,40 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str], bool]] = [
         False,
     ),
 ]
+RUNTIME_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (label, pat) for label, pat, _ in SECRET_PATTERNS
+] + [
+    ("BEARER_TOKEN", re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{16,})")),
+    ("BASIC_AUTH", re.compile(r"\bBasic\s+([A-Za-z0-9+/=]{12,})")),
+    ("CREDENTIALED_URI", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:([^/\s@]{4,})@[^/\s]+")),
+    ("API_KEY_HEADER", re.compile(r"(?i)\bX-API-Key\s*:\s*([^\s]{16,})")),
+    (
+        "ENV_SECRET_ASSIGNMENT",
+        re.compile(
+            r"(?i)\b[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_TOKEN|RUNNER_TOKEN|PRIVATE_KEY)"
+            r"\s*[:=]\s*['\"]?([^\s'\"\r\n]{12,})"
+        ),
+    ),
+]
+COOKIE_HEADER_RE = re.compile(r"(?i)\b(?:Set-Cookie|Cookie)\s*:\s*([^\r\n]+)")
+COOKIE_STD_ATTRS = frozenset(
+    {"path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned"}
+)
+LIVE_SAFE_EXACT_RE = re.compile(
+    r"(?:true|false|yes|no|set|unset|ok|configured|present|redacted|masked|empty|none|example|dummy|placeholder|<redacted>)",
+    re.I,
+)
 SAFE_PLACEHOLDER_RE = re.compile(
     r"(?:example|dummy|synthetic|placeholder|fake|redacted|test[_-]?key|xxxx|0000|your[_-])",
     re.I,
 )
+
+LIVE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,47}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+DEPLOY_EXACT_NAMES = frozenset(
+    {"fly.toml", "wrangler.toml", "serverless.yml", "serverless.yaml", "Procfile", "flake.nix"}
+)
+DEPLOY_DIR_SEGMENTS = frozenset({"k8s", "helm", "deploy", "infra"})
 
 TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:test_[^/]+\.py|[^/]+_test\.(?:go|py|rs|ts|js)|"
@@ -60,11 +138,51 @@ TEST_FILE_RE = re.compile(
 IMPL_EXT_RE = re.compile(r"\.(?:go|py|ts|tsx|js|jsx|rs|java|c|cpp|h|hpp|rb|php|sh)$")
 
 
-def run_cmd(cmd: list[str] | str, cwd: Path, shell: bool = False) -> tuple[int, str, str]:
+def is_injection_env(name: str) -> bool:
+    if name in INJECTION_ENV_EXACT:
+        return True
+    return any(name.startswith(pref) for pref in INJECTION_ENV_PREFIXES)
+
+
+def scan_runtime_secrets(text: str) -> list[str]:
+    """Scan runtime text/args against all 11 secret classes using exact whole-value exemptions only."""
+    hits: set[str] = set()
+    for line in text.splitlines():
+        for label, pat in RUNTIME_SECRET_PATTERNS:
+            for sm in pat.finditer(line):
+                val = sm.group(1) if sm.lastindex else sm.group(0)
+                if LIVE_SAFE_EXACT_RE.fullmatch(val.strip()):
+                    continue
+                hits.add(label)
+        for cm in COOKIE_HEADER_RE.finditer(line):
+            raw_cookie = cm.group(1)
+            for part in raw_cookie.split(";"):
+                tok = part.strip()
+                if "=" not in tok:
+                    continue
+                k, v = tok.split("=", 1)
+                if k.strip().lower() in COOKIE_STD_ATTRS:
+                    continue
+                v_clean = v.strip().strip('"').strip("'")
+                if len(v_clean) < 12:
+                    continue
+                if LIVE_SAFE_EXACT_RE.fullmatch(v_clean):
+                    continue
+                hits.add("COOKIE_HEADER")
+    return sorted(hits)
+
+
+def run_cmd(
+    cmd: list[str] | str,
+    cwd: Path,
+    shell: bool = False,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
     proc = subprocess.run(
         cmd,
         cwd=str(cwd),
         shell=shell,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -82,6 +200,130 @@ def git_status_porcelain(repo: Path) -> list[str]:
     if rc != 0:
         return [f"GIT_STATUS_ERROR(rc={rc})"]
     return [line for line in out.splitlines() if line.strip()]
+
+
+def git_status_porcelain_z(repo: Path) -> tuple[int, list[tuple[str, str, str | None]]]:
+    """Run `git status --porcelain -z -uall` and return (rc, [(xy, path, orig_path)])."""
+    rc, out, _ = run_cmd(["git", "status", "--porcelain", "-z", "-uall"], repo)
+    if rc != 0:
+        return rc, []
+    tokens = out.split("\0")
+    entries: list[tuple[str, str, str | None]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        xy = tok[:2]
+        path = tok[3:] if len(tok) > 3 else ""
+        orig: str | None = None
+        if "R" in xy or "C" in xy:
+            i += 1
+            if i < len(tokens):
+                orig = tokens[i]
+        entries.append((xy, path, orig))
+        i += 1
+    return 0, entries
+
+
+def git_blob_sha1_bytes(data: bytes) -> str:
+    h = hashlib.sha1()
+    h.update(f"blob {len(data)}\0".encode("ascii"))
+    h.update(data)
+    return h.hexdigest()
+
+
+def git_blob_sha1(path: Path) -> str:
+    return git_blob_sha1_bytes(path.read_bytes())
+
+
+def git_ls_tree_entry(repo: Path, rev: str, relpath: str) -> tuple[int, str | None, str | None, str | None, str | None]:
+    """Query exact tracked entry in `<rev>` via `git --literal-pathspecs ls-tree -z`."""
+    rc, out, _ = run_cmd(["git", "--literal-pathspecs", "ls-tree", "-z", rev, "--", relpath], repo)
+    if rc != 0:
+        return rc, None, None, None, None
+    records = [r for r in out.split("\0") if r]
+    if len(records) != 1:
+        return 0, None, None, None, None
+    rec = records[0]
+    if "\t" not in rec:
+        return 0, None, None, None, None
+    meta, matched_path = rec.split("\t", 1)
+    parts = meta.split()
+    if len(parts) != 3:
+        return 0, None, None, None, None
+    mode, obj_type, sha = parts
+    return 0, mode, obj_type, sha, matched_path
+
+
+def git_ls_tree_manifest(repo: Path, rev: str) -> tuple[int, dict[str, tuple[str, str]]]:
+    """Return all tracked regular files (100644/100755) in `<rev>` as `{relpath: (mode, blob_sha)}`."""
+    rc, out, _ = run_cmd(["git", "--literal-pathspecs", "ls-tree", "-r", "-z", rev], repo)
+    if rc != 0:
+        return rc, {}
+    manifest: dict[str, tuple[str, str]] = {}
+    for rec in out.split("\0"):
+        if not rec or "\t" not in rec:
+            continue
+        meta, path = rec.split("\t", 1)
+        parts = meta.split()
+        if len(parts) != 3:
+            continue
+        mode, obj_type, sha = parts
+        if obj_type == "blob" and mode in ("100644", "100755"):
+            manifest[path] = (mode, sha)
+    return 0, manifest
+
+
+def git_diff_name_only(repo: Path, base_sha: str, head_sha: str) -> tuple[int, list[str]]:
+    rc, out, _ = run_cmd(["git", "diff", "--name-only", "-z", f"{base_sha}..{head_sha}"], repo)
+    if rc != 0:
+        return rc, []
+    return 0, [p for p in out.split("\0") if p]
+
+
+def normalize_repo_relpath(raw: str) -> str | None:
+    """Normalize a POSIX repo-relative path; reject absolute, NUL, `..`, Windows drives, wildcards."""
+    if not raw or "\0" in raw or "\\" in raw:
+        return None
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return None
+    if any(ch in raw for ch in ("*", "?", "[", "]")):
+        return None
+    parts = [p for p in raw.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def deploy_manifest_touched(diff_files: list[str]) -> list[str]:
+    """Return stack-agnostic deploy/infra manifest paths touched in diff (excluding *.md and tests/)."""
+    matched: list[str] = []
+    for raw in diff_files:
+        p = raw.replace("\\", "/").lstrip("./")
+        if not p:
+            continue
+        if p.lower().endswith(".md"):
+            continue
+        parts = [seg for seg in p.split("/") if seg]
+        if not parts:
+            continue
+        if any(seg.lower() in ("test", "tests") for seg in parts[:-1]):
+            continue
+        base = parts[-1]
+        base_l = base.lower()
+        is_match = (
+            base.startswith("Dockerfile")
+            or ("compose" in base_l and (base_l.endswith(".yml") or base_l.endswith(".yaml")))
+            or base_l.endswith(".tf")
+            or base_l.endswith(".service")
+            or base in DEPLOY_EXACT_NAMES
+            or any(seg in DEPLOY_DIR_SEGMENTS for seg in parts[:-1])
+        )
+        if is_match:
+            matched.append(p)
+    return sorted(set(matched))
 
 
 def redact(secret: str) -> str:
@@ -222,18 +464,100 @@ def extract_pack_blocks(sprint_text: str) -> list[tuple[str, list[str]]]:
 def parse_pack_tier(header: str, body_lines: list[str]) -> tuple[str | None, str | None]:
     """Return (concrete_tier, error_code) where concrete_tier is T1|T2|T3 or None."""
     combined = header + "\n" + "\n".join(body_lines)
-    m = re.search(r"\bTier\s*[:：]\s*(?:\*\*)?([^\n|)\]`]+)", combined, re.I)
+    m = re.search(r"\bTier(?:\*\*)?\s*[:：]\s*([^\n]+)", combined, re.I)
     if not m:
         return None, "MISSING_PACK_TIER"
-    raw_val = m.group(1).strip().strip("*").strip("`").strip()
-    # Strip trailing parenthetical notes or punctuation
-    token = raw_val.split()[0].rstrip("）),;，。") if raw_val else ""
+    line_tail = m.group(1)
+    clean_tail = line_tail.replace("*", "").replace("`", "")
+    # Evaluate multi-tier ambiguity BEFORE splitting on `|` or `)`
+    if re.search(r"\bT[123]\s*[/|]\s*T[123]\b", clean_tail, re.I):
+        return None, "AMBIGUOUS_PACK_TIER"
+    seg = re.split(r"[|）)\];,，。]", clean_tail, maxsplit=1)[0].strip()
+    token = seg.split()[0] if seg else ""
     if re.fullmatch(r"T[123]", token, re.I):
-        # Ensure it's not followed by `/T3` or `|T3`
-        if re.search(r"T[123]\s*[/|]\s*T[123]", raw_val, re.I):
-            return None, "AMBIGUOUS_PACK_TIER"
         return token.upper(), None
     return None, "AMBIGUOUS_PACK_TIER"
+
+
+def _strip_paren_note(val: str) -> str:
+    idx_candidates = [i for i in (val.find("("), val.find("（")) if i != -1]
+    if idx_candidates:
+        val = val[: min(idx_candidates)]
+    return val.replace("*", "").replace("`", "").strip()
+
+
+def parse_sprint_type(sprint_text: str) -> tuple[str | None, bool, str | None]:
+    """Scan all `Sprint type` occurrences outside fences; return (concrete_type, is_ambiguous, detail)."""
+    rx = re.compile(r"^(?:[-*+]\s*)?(?:\*\*)?Sprint\s+type(?:\*\*)?\s*[:：]\s*(.*)$", re.I)
+    concrete: set[str] = set()
+    saw_placeholder = False
+    saw_empty = False
+    in_fence = False
+    for line in sprint_text.splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = rx.match(s)
+        if not m:
+            continue
+        cleaned = _strip_paren_note(m.group(1))
+        if not cleaned:
+            saw_empty = True
+            continue
+        if "/" in cleaned or "|" in cleaned:
+            saw_placeholder = True
+            continue
+        token = cleaned.split()[0].rstrip(",;，。").lower()
+        if token:
+            concrete.add(token)
+        else:
+            saw_empty = True
+
+    if len(concrete) == 1:
+        return next(iter(concrete)), False, None
+    if len(concrete) > 1:
+        return None, True, f"conflicting Sprint type values: {sorted(concrete)}"
+    if saw_placeholder or saw_empty:
+        return None, True, "no single concrete Sprint type declared (placeholder/empty only)"
+    return None, False, None
+
+
+def parse_pack_type(header: str, body_lines: list[str]) -> str | None:
+    """Parse single concrete Pack type from header `(Tier: T3 | Type: ...)` or body `- Pack type: ...`."""
+    concrete: set[str] = set()
+    hm = re.search(r"\b(?:Pack\s+)?Type(?:\*\*)?\s*[:：]\s*([^)\]\n）]+)", header, re.I)
+    if hm:
+        cleaned = _strip_paren_note(hm.group(1))
+        if cleaned and "/" not in cleaned and "|" not in cleaned:
+            tok = cleaned.split()[0].rstrip(",;，。").lower()
+            if tok:
+                concrete.add(tok)
+
+    body_rx = re.compile(r"^(?:[-*+]\s*)?(?:\*\*)?Pack\s+type(?:\*\*)?\s*[:：]\s*(.+)$", re.I)
+    in_fence = False
+    for line in body_lines:
+        s = line.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        bm = body_rx.match(s)
+        if not bm:
+            continue
+        cleaned = _strip_paren_note(bm.group(1))
+        if not cleaned or "/" in cleaned or "|" in cleaned:
+            continue
+        tok = cleaned.split()[0].rstrip(",;，。").lower()
+        if tok:
+            concrete.add(tok)
+
+    if len(concrete) == 1:
+        return next(iter(concrete))
+    return None
 
 
 def parse_pack_fields(body_lines: list[str]) -> dict[str, str]:
@@ -309,7 +633,16 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
 
     packs = extract_pack_blocks(text)
     compat_legacy = bool(getattr(args, "compat_legacy", False))
+    sprint_type, sprint_type_ambig, sprint_type_detail = parse_sprint_type(text)
+    if sprint_type_ambig:
+        warnings.append(
+            {
+                "code": "WARN_AMBIGUOUS_SPRINT_TYPE",
+                "detail": sprint_type_detail or "Ambiguous or conflicting Sprint type declaration.",
+            }
+        )
 
+    packs_meta: list[dict[str, Any]] = []
     if not compat_legacy:
         if not packs:
             blockers.append({
@@ -318,6 +651,8 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
             })
         for header, body_lines in packs:
             tier, tier_err = parse_pack_tier(header, body_lines)
+            pack_type = parse_pack_type(header, body_lines)
+            packs_meta.append({"pack": header, "tier": tier, "pack_type": pack_type})
             if tier_err:
                 blockers.append({
                     "code": tier_err,
@@ -326,6 +661,14 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
                 })
                 continue
             assert tier is not None
+            if tier == "T3" and pack_type is None:
+                warnings.append(
+                    {
+                        "code": "WARN_T3_MISSING_PACK_TYPE",
+                        "pack": header,
+                        "detail": f"T3 Pack `{header}` omits concrete `Pack type` (e.g., `deploy_gate`, `production_change`, `runtime_translation`, `research_only`).",
+                    }
+                )
             fields = parse_pack_fields(body_lines)
             for req in TIER_REQUIRED_FIELDS[tier]:
                 if req not in fields:
@@ -344,6 +687,11 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
                         "field": req,
                         "detail": f"Pack `{header}` ({tier}) field `{req}` is empty or placeholder-only.",
                     })
+    else:
+        for header, body_lines in packs:
+            tier, _ = parse_pack_tier(header, body_lines)
+            pack_type = parse_pack_type(header, body_lines)
+            packs_meta.append({"pack": header, "tier": tier, "pack_type": pack_type})
 
     if not re.search(r"\b(?:DoD|DONE|验收标准|Acceptance|完成标准)\b", text, re.I):
         warnings.append({"code": "MISSING_DOD_SECTION", "detail": "No explicit DoD / DONE / acceptance section detected"})
@@ -355,9 +703,11 @@ def mode_design(args: argparse.Namespace) -> dict[str, Any]:
         "repo": str(repo),
         "sprint": str(sprint_path),
         "compat_legacy": compat_legacy,
+        "sprint_type": sprint_type,
         "checked_existing_paths": len(candidates),
         "skipped_new_paths": len(skipped_new),
         "pack_count": len(packs),
+        "packs": packs_meta,
         "ok": len(blockers) == 0,
         "blockers": blockers,
         "warnings": warnings,
@@ -625,27 +975,1111 @@ def parse_test_output(output: str) -> dict[str, Any]:
     return {"executed_count": executed, "skipped_count": skipped}
 
 
-def mode_close(args: argparse.Namespace) -> dict[str, Any]:
-    """Hard release closeout gate."""
-    repo = Path(args.repo).resolve()
-    ledger_repo = Path(args.ledger_repo).resolve() if args.ledger_repo else repo
-    blockers: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
+def _path_is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
 
-    dirty = git_status_porcelain(repo)
-    if dirty:
+
+def _verify_pinned_file(repo_root: Path, rev: str, raw_path: Path) -> tuple[str | None, str | None]:
+    """Verify `raw_path` does not escape `repo_root` and matches tracked blob in `<rev>`.
+    Returns (error_code, relpath). error_code is None on success.
+    """
+    try:
+        resolved = raw_path.resolve(strict=True)
+    except OSError:
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", None
+
+    if not _path_is_within(resolved, repo_root):
+        return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", None
+
+    if not resolved.is_file():
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", None
+
+    # Check symlink itself if raw_path is a symlink inside repo_root
+    if raw_path.is_symlink():
+        try:
+            link_parent_resolved = raw_path.parent.resolve(strict=True)
+        except OSError:
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", None
+        if not _path_is_within(link_parent_resolved, repo_root):
+            return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", None
+        link_rel = (link_parent_resolved / raw_path.name).relative_to(repo_root).as_posix()
+        rc, mode, obj_type, sha, matched = git_ls_tree_entry(repo_root, rev, link_rel)
+        if rc != 0 or matched != link_rel or obj_type != "blob" or mode != "120000" or not sha:
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", link_rel
+        link_target_bytes = os.readlink(raw_path).encode("utf-8", errors="surrogateescape")
+        if git_blob_sha1_bytes(link_target_bytes) != sha:
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", link_rel
+
+    rel = resolved.relative_to(repo_root).as_posix()
+    rc, mode, obj_type, sha, matched = git_ls_tree_entry(repo_root, rev, rel)
+    if rc != 0 or matched != rel or obj_type != "blob" or mode not in ("100644", "100755") or not sha:
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rel
+    if git_blob_sha1(resolved) != sha:
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rel
+    return None, rel
+
+
+_HOOK_INTERPRETERS = frozenset(
+    {
+        "bash",
+        "sh",
+        "zsh",
+        "python",
+        "python3",
+        "node",
+        "env",
+        "/usr/bin/env",
+        "/bin/sh",
+        "/bin/bash",
+        "/usr/bin/python3",
+    }
+)
+_SHELL_META_RE = re.compile(r"[;|&`><\n\r]|\$\(")
+_HOOK_SCRIPT_EXTS = (".py", ".sh", ".js", ".ts", ".mjs", ".cjs", ".json", ".yaml", ".yml", ".toml")
+
+
+def _extract_hook_commands_from_json(obj: Any, inside_hooks: bool = False) -> list[str]:
+    cmds: list[str] = []
+    if isinstance(obj, dict):
+        if inside_hooks and isinstance(obj.get("command"), str):
+            cmds.append(obj["command"])
+        for k, v in obj.items():
+            cmds.extend(_extract_hook_commands_from_json(v, inside_hooks=inside_hooks or (k == "hooks")))
+    elif isinstance(obj, list):
+        for item in obj:
+            cmds.extend(_extract_hook_commands_from_json(item, inside_hooks=inside_hooks))
+    return cmds
+
+
+def _parse_shell_wrapper_targets(
+    script_path: Path,
+    repo_root: Path,
+    blockers: list[dict[str, Any]],
+) -> list[Path]:
+    """Parse explicit script targets invoked by a shell wrapper hook."""
+    targets: list[Path] = []
+    try:
+        text = script_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        blockers.append({"code": "UNRESOLVABLE_GOVERNANCE_REF", "path": str(script_path)})
+        return targets
+
+    parent_str = str(script_path.parent)
+    repo_str = str(repo_root)
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("set "):
+            continue
+        # Only inspect lines invoking a sub-command/interpreter
+        if not re.match(r"^(?:exec\s+)?(?:python3?|bash|sh|/usr/bin/env\s+\S+)\b", line):
+            continue
+        expanded = (
+            line.replace('"$(dirname "$0")"', f'"{parent_str}"')
+            .replace('$(dirname "$0")', parent_str)
+            .replace("${SCRIPT_DIR}", parent_str)
+            .replace("$SCRIPT_DIR", parent_str)
+            .replace("${CLAUDE_PROJECT_DIR}", repo_str)
+            .replace("$CLAUDE_PROJECT_DIR", repo_str)
+            .replace('"$@"', "")
+            .replace("$@", "")
+        )
+        if _SHELL_META_RE.search(expanded):
+            blockers.append(
+                {
+                    "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                    "source": str(script_path),
+                    "detail": "Shell hook wrapper contains unresolvable shell metacharacters.",
+                }
+            )
+            continue
+        try:
+            tokens = shlex.split(expanded)
+        except ValueError:
+            blockers.append(
+                {
+                    "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                    "source": str(script_path),
+                    "detail": "Failed to tokenize shell hook wrapper invocation.",
+                }
+            )
+            continue
+        if tokens and tokens[0] == "exec":
+            tokens = tokens[1:]
+        skip_next = False
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in _HOOK_INTERPRETERS:
+                continue
+            if tok.startswith("-"):
+                if tok in ("-c", "-e"):
+                    blockers.append(
+                        {
+                            "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                            "source": str(script_path),
+                            "detail": f"Dynamic inline execution flag `{tok}` in hook wrapper.",
+                        }
+                    )
+                    break
+                if tok in ("-m", "--mode", "--protocol", "--repo"):
+                    skip_next = True
+                continue
+            if "$" in tok:
+                blockers.append(
+                    {
+                        "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                        "source": str(script_path),
+                        "detail": "Unexpanded variable in shell hook wrapper target.",
+                    }
+                )
+                break
+            cand = Path(tok) if os.path.isabs(tok) else (repo_root / tok)
+            if not cand.exists():
+                blockers.append(
+                    {
+                        "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                        "source": str(script_path),
+                        "ref": tok,
+                    }
+                )
+                break
+            targets.append(cand)
+            break
+    return targets
+
+
+def _walk_files_in_dir(root_dir: Path, repo_root: Path, blockers: list[dict[str, Any]]) -> list[Path]:
+    files: list[Path] = []
+    if not root_dir.exists() and not root_dir.is_symlink():
+        return files
+    if root_dir.is_symlink():
+        try:
+            r = root_dir.resolve(strict=True)
+        except OSError:
+            blockers.append({"code": "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", "path": str(root_dir)})
+            return files
+        if not _path_is_within(r, repo_root):
+            blockers.append({"code": "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", "path": str(root_dir)})
+            return files
+        if r.is_file():
+            return [root_dir]
+    for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        dp = Path(dirpath)
+        for dname in list(dirnames):
+            d_full = dp / dname
+            if d_full.is_symlink():
+                try:
+                    dr = d_full.resolve(strict=True)
+                except OSError:
+                    blockers.append({"code": "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", "path": str(d_full)})
+                    continue
+                if not _path_is_within(dr, repo_root):
+                    blockers.append({"code": "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", "path": str(d_full)})
+                    continue
+                if dr.is_dir():
+                    files.extend(_walk_files_in_dir(dr, repo_root, blockers))
+        for fname in filenames:
+            files.append(dp / fname)
+    return files
+
+
+def check_active_governance(
+    gov_repo: Path,
+    gov_head_sha: str | None,
+    sprint_path: Path | None,
+    is_separate_ledger: bool,
+    blockers: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """A1.3: Active governance scope dirty check + loaded/hook input pinning."""
+    gov_root = gov_repo.resolve()
+    pinned_files: list[Path] = []
+    governed_data_patterns: list[str] = []
+    h_gates_active = False
+    has_custom_active_hook = False
+    manifest_found = False
+
+    # 1) Always-active top-level governance docs if present on disk
+    for rel in (
+        "docs/task/progress.md",
+        "docs/task/pitfalls.md",
+        "docs/qa/pitfalls.md",
+        "pitfalls.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "README.md",
+    ):
+        cand = gov_root / rel
+        if cand.exists() or cand.is_symlink():
+            pinned_files.append(cand)
+
+    sprint_rel_in_gov: str | None = None
+    if sprint_path is not None:
+        try:
+            s_res = sprint_path.resolve(strict=True)
+            if _path_is_within(s_res, gov_root):
+                sprint_rel_in_gov = s_res.relative_to(gov_root).as_posix()
+                pinned_files.append(sprint_path)
+        except OSError:
+            pass
+
+    # 2) All files (ignoring empty directories!) under .claude/, .gemini/, .agents/
+    for cfg_dir in (".claude", ".gemini", ".agents"):
+        pinned_files.extend(_walk_files_in_dir(gov_root / cfg_dir, gov_root, blockers))
+
+    # 3) Parse active hook JSON configs
+    hook_json_files: list[Path] = []
+    for base_dir in (gov_root / ".claude", gov_root / ".gemini"):
+        if base_dir.is_dir():
+            for p in sorted(base_dir.glob("settings*.json")):
+                if p.is_file() or p.is_symlink():
+                    hook_json_files.append(p)
+    agents_hooks = gov_root / ".agents" / "hooks.json"
+    if agents_hooks.is_file() or agents_hooks.is_symlink():
+        hook_json_files.append(agents_hooks)
+
+    hook_scripts: list[Path] = []
+    for hj in hook_json_files:
+        try:
+            data = json.loads(hj.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            blockers.append({"code": "UNRESOLVABLE_GOVERNANCE_REF", "path": str(hj), "detail": "Invalid hook JSON config."})
+            continue
+        is_hooks_root = hj.name == "hooks.json"
+        cmds = _extract_hook_commands_from_json(data, inside_hooks=is_hooks_root)
+        for cmd in cmds:
+            if "h-gates-stop" in cmd:
+                h_gates_active = True
+            else:
+                has_custom_active_hook = True
+            if _SHELL_META_RE.search(cmd):
+                blockers.append(
+                    {
+                        "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                        "source": str(hj),
+                        "detail": "Hook command contains disallowed shell metacharacters.",
+                    }
+                )
+                continue
+            expanded_cmd = (
+                cmd.replace("${CLAUDE_PROJECT_DIR}", str(gov_root))
+                .replace("$CLAUDE_PROJECT_DIR", str(gov_root))
+                .replace("${PWD}", str(gov_root))
+                .replace("$PWD", str(gov_root))
+            )
+            try:
+                tokens = shlex.split(expanded_cmd)
+            except ValueError:
+                blockers.append({"code": "UNRESOLVABLE_GOVERNANCE_REF", "source": str(hj), "detail": "Unparseable hook command."})
+                continue
+            if any("$" in t for t in tokens):
+                blockers.append(
+                    {
+                        "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                        "source": str(hj),
+                        "detail": "Hook command contains unexpanded environment variable.",
+                    }
+                )
+                continue
+            found_target = False
+            skip_next = False
+            for tok in tokens:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok in _HOOK_INTERPRETERS:
+                    continue
+                if tok.startswith("-"):
+                    if tok in ("-c", "-e"):
+                        blockers.append(
+                            {
+                                "code": "UNRESOLVABLE_GOVERNANCE_REF",
+                                "source": str(hj),
+                                "detail": f"Dynamic inline execution `{tok}` in hook command.",
+                            }
+                        )
+                        found_target = True
+                        break
+                    if tok in ("-m", "--mode", "--protocol", "--repo"):
+                        skip_next = True
+                    continue
+                if "/" in tok or tok.endswith(_HOOK_SCRIPT_EXTS) or not found_target:
+                    cand = Path(tok) if os.path.isabs(tok) else (gov_root / tok)
+                    try:
+                        cres = cand.resolve(strict=True)
+                    except OSError:
+                        blockers.append({"code": "UNRESOLVABLE_GOVERNANCE_REF", "source": str(hj), "ref": tok})
+                        found_target = True
+                        break
+                    if not _path_is_within(cres, gov_root):
+                        blockers.append({"code": "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", "source": str(hj), "ref": tok})
+                        found_target = True
+                        break
+                    pinned_files.append(cand)
+                    hook_scripts.append(cand)
+                    found_target = True
+                    if "h-gates-stop" in tok:
+                        h_gates_active = True
+
+    # 4) Parse shell wrapper hooks under .claude/hooks/* or resolved hook scripts
+    hooks_dir = gov_root / ".claude" / "hooks"
+    if hooks_dir.is_dir():
+        for hp in sorted(hooks_dir.iterdir()):
+            if hp.is_file() and hp.suffix == ".sh" and hp not in hook_scripts:
+                hook_scripts.append(hp)
+    for hs in list(hook_scripts):
+        if hs.is_file() and hs.suffix == ".sh":
+            wrapper_targets = _parse_shell_wrapper_targets(hs, gov_root, blockers)
+            for wt in wrapper_targets:
+                pinned_files.append(wt)
+                if "h-gates-stop" in wt.name:
+                    h_gates_active = True
+
+    # 5) Explicit governance data manifests (.claude/governance-inputs.json or .agents/governance-inputs.json)
+    for mf_rel in (".claude/governance-inputs.json", ".agents/governance-inputs.json"):
+        mf = gov_root / mf_rel
+        if mf.exists() or mf.is_symlink():
+            manifest_found = True
+            pinned_files.append(mf)
+            try:
+                mdata = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                blockers.append({"code": "UNRESOLVABLE_GOVERNANCE_REF", "path": mf_rel, "detail": "Invalid governance-inputs.json."})
+                continue
+            raw_list = mdata if isinstance(mdata, list) else (mdata.get("paths") if isinstance(mdata, dict) else None)
+            if raw_list is None and isinstance(mdata, dict):
+                raw_list = mdata.get("inputs")
+            if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
+                blockers.append({"code": "UNRESOLVABLE_GOVERNANCE_REF", "path": mf_rel, "detail": "Manifest must list repo-relative path/glob strings."})
+                continue
+            for pat in raw_list:
+                if not pat or pat.startswith("/") or "\\" in pat or ".." in pat.split("/") or re.match(r"^[A-Za-z]:", pat):
+                    blockers.append({"code": "UNRESOLVABLE_GOVERNANCE_REF", "path": mf_rel, "ref": pat})
+                    continue
+                governed_data_patterns.append(pat)
+                for match_p in sorted(gov_root.glob(pat)):
+                    if match_p.is_dir():
+                        pinned_files.extend(_walk_files_in_dir(match_p, gov_root, blockers))
+                    elif match_p.exists() or match_p.is_symlink():
+                        pinned_files.append(match_p)
+
+    # 6) Built-in h-gates-stop data roots
+    if h_gates_active:
+        for data_root in ("assessment", "data/derived"):
+            pinned_files.extend(_walk_files_in_dir(gov_root / data_root, gov_root, blockers))
+
+    # 7) Custom active hook requires explicit governance-inputs.json manifest
+    if has_custom_active_hook and not manifest_found:
         blockers.append(
             {
-                "code": "DIRTY_WORKTREE",
-                "detail": f"Implementation repo has {len(dirty)} uncommitted/untracked entries; closeout requires clean immutable commit.",
-                "sample": dirty[:10],
+                "code": "UNDECLARED_HOOK_GOVERNANCE_INPUTS",
+                "detail": "Custom active hook configured without .claude/governance-inputs.json or .agents/governance-inputs.json manifest.",
             }
         )
 
+    # 8) Dual-repo ledger dirty classification (`git status --porcelain -z -uall`)
+    dirty_total = 0
+    if is_separate_ledger:
+        l_rc, l_entries = git_status_porcelain_z(gov_root)
+        if l_rc != 0:
+            blockers.append({"code": "LEDGER_GIT_STATUS_FAILED", "exit_code": l_rc})
+        else:
+            dirty_total = len(l_entries)
+            gov_dirty: list[str] = []
+            non_gov_dirty: list[str] = []
+
+            def is_gov_path(p: str) -> bool:
+                norm = p.replace("\\", "/").lstrip("./")
+                if norm in ("AGENTS.md", "CLAUDE.md", "README.md", "pitfalls.md"):
+                    return True
+                if norm.startswith(("docs/", ".claude/", ".gemini/", ".agents/")):
+                    return True
+                if sprint_rel_in_gov and norm == sprint_rel_in_gov:
+                    return True
+                if h_gates_active and norm.startswith(("assessment/", "data/derived/")):
+                    return True
+                for pat in governed_data_patterns:
+                    if fnmatch.fnmatch(norm, pat) or norm.startswith(pat.rstrip("/") + "/"):
+                        return True
+                return False
+
+            for _, p_new, p_old in l_entries:
+                paths_to_check = [p for p in (p_new, p_old) if p]
+                for p_item in paths_to_check:
+                    if is_gov_path(p_item):
+                        gov_dirty.append(p_item)
+                    else:
+                        non_gov_dirty.append(p_item)
+
+            if gov_dirty:
+                blockers.append(
+                    {
+                        "code": "DIRTY_LEDGER_WORKTREE",
+                        "detail": f"Ledger repo has {len(gov_dirty)} uncommitted governance-scope entries.",
+                        "sample": sorted(set(gov_dirty))[:15],
+                    }
+                )
+            if non_gov_dirty:
+                warnings.append(
+                    {
+                        "code": "WARN_LEDGER_NON_GOVERNANCE_DIRTY",
+                        "detail": f"Ledger repo has {len(set(non_gov_dirty))} dirty path(s) outside active governance scope.",
+                        "paths": sorted(set(non_gov_dirty)),
+                    }
+                )
+
+    # 9) Pin-verify all enumerated active governance files against <gov_head_sha>
+    if gov_head_sha:
+        seen_raw: set[str] = set()
+        bad_untracked: list[str] = []
+        bad_escapes: list[str] = []
+        for pf in pinned_files:
+            key = str(pf)
+            if key in seen_raw:
+                continue
+            seen_raw.add(key)
+            err_code, rel = _verify_pinned_file(gov_root, gov_head_sha, pf)
+            if err_code == "LEDGER_GOVERNANCE_SYMLINK_ESCAPE":
+                bad_escapes.append(rel or str(pf))
+            elif err_code == "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT":
+                bad_untracked.append(rel or str(pf))
+        if bad_escapes:
+            blockers.append(
+                {
+                    "code": "LEDGER_GOVERNANCE_SYMLINK_ESCAPE",
+                    "paths": sorted(set(bad_escapes))[:15],
+                }
+            )
+        if bad_untracked:
+            blockers.append(
+                {
+                    "code": "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT",
+                    "detail": "Active/loaded governance input is untracked, gitignored, or modified vs HEAD.",
+                    "paths": sorted(set(bad_untracked))[:15],
+                }
+            )
+
+    return {
+        "repo": str(gov_root),
+        "head_sha": gov_head_sha,
+        "dirty_files": dirty_total,
+        "pinned_count": len(pinned_files),
+        "h_gates_active": h_gates_active,
+    }
+
+
+def _check_snapshot_manifest(
+    snapshot: Path,
+    manifest: dict[str, tuple[str, str]],
+    err_code: str,
+) -> dict[str, Any] | None:
+    """Verify snapshot contains zero .git, zero symlinks/special files, exact manifest paths, and exact Git blob SHA-1s."""
+    if (snapshot / ".git").exists() or (snapshot / ".git").is_symlink():
+        return {"code": err_code, "detail": "Snapshot unexpectedly contains .git entry."}
+
+    found_paths: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(snapshot, followlinks=False):
+        dp = Path(dirpath)
+        for dname in dirnames:
+            d_full = dp / dname
+            if dname == ".git" or d_full.is_symlink():
+                return {"code": err_code, "detail": f"Disallowed directory/symlink in snapshot: {dname}"}
+        for fname in filenames:
+            f_full = dp / fname
+            try:
+                st = os.lstat(f_full)
+            except OSError:
+                return {"code": err_code, "detail": f"Unable to stat snapshot entry: {fname}"}
+            if not stat.S_ISREG(st.st_mode):
+                return {"code": err_code, "detail": f"Non-regular file in snapshot: {fname}"}
+            rel = f_full.relative_to(snapshot).as_posix()
+            found_paths.add(rel)
+
+    expected_paths = set(manifest.keys())
+    if found_paths != expected_paths:
+        missing = sorted(expected_paths - found_paths)[:10]
+        extra = sorted(found_paths - expected_paths)[:10]
+        return {
+            "code": err_code,
+            "detail": "Snapshot file set does not match immutable git ls-tree manifest.",
+            "missing_sample": missing,
+            "extra_sample": extra,
+        }
+
+    for rel, (_, expected_sha) in manifest.items():
+        actual_sha = git_blob_sha1(snapshot / rel)
+        if actual_sha != expected_sha:
+            return {
+                "code": err_code,
+                "detail": f"Snapshot file blob SHA mismatch for `{rel}`.",
+                "path": rel,
+            }
+    return None
+
+
+def _verify_ro_snapshot_isolation(snapshot: Path) -> bool:
+    """Verify kernel RO mount (ST_RDONLY) OR separate non-owner UID with zero write access on root, subdirs, and files."""
+    if not snapshot.is_dir() or snapshot.is_symlink():
+        return False
+    try:
+        stv = os.statvfs(snapshot)
+        st_rdonly = getattr(os, "ST_RDONLY", 0)
+        if st_rdonly and (stv.f_flag & st_rdonly):
+            return True
+    except OSError:
+        return False
+
+    euid = os.geteuid() if hasattr(os, "geteuid") else -1
+    if euid == 0:
+        # Root on a read-write mount can always write/chmod
+        return False
+
+    def is_non_owner_unwritable(p: Path) -> bool:
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        if st.st_uid == euid:
+            return False
+        if os.access(p, os.W_OK):
+            return False
+        return True
+
+    if not is_non_owner_unwritable(snapshot):
+        return False
+    for dirpath, dirnames, filenames in os.walk(snapshot, followlinks=False):
+        dp = Path(dirpath)
+        for name in dirnames + filenames:
+            if not is_non_owner_unwritable(dp / name):
+                return False
+    return True
+
+
+def _extract_git_archive_to_snapshot(repo: Path, head_sha: str, snapshot: Path) -> str | None:
+    """Extract `git archive --format=tar <head_sha>` via manual safe tarfile whitelist.
+    Files get 0500/0400, subdirs stay 0700 so finally cleanup succeeds cleanly.
+    Returns error detail string on failure, None on success.
+    """
+    proc = subprocess.run(
+        ["git", "archive", "--format=tar", head_sha],
+        cwd=str(repo),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        return f"git archive failed (rc={proc.returncode}): {proc.stderr.decode('utf-8', errors='ignore').strip()}"
+
+    snap_resolved = snapshot.resolve()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+            for member in tf.getmembers():
+                # Skip PAX global/extended metadata headers
+                if member.type in (tarfile.XGLTYPE, tarfile.XHDTYPE):
+                    continue
+                norm = normalize_repo_relpath(member.name.rstrip("/"))
+                if member.isdir():
+                    if not member.name or member.name in (".", "./"):
+                        continue
+                    if not norm:
+                        return f"Unsafe archive directory path: {member.name}"
+                    dest_dir = snap_resolved / norm
+                    if not _path_is_within(dest_dir, snap_resolved):
+                        return f"Archive directory escapes snapshot: {member.name}"
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    os.chmod(dest_dir, 0o700)
+                    continue
+                if member.isreg():
+                    if not norm:
+                        return f"Unsafe archive file path: {member.name}"
+                    dest = snap_resolved / norm
+                    if not _path_is_within(dest, snap_resolved):
+                        return f"Archive file escapes snapshot: {member.name}"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.chmod(dest.parent, 0o700)
+                    src = tf.extractfile(member)
+                    if src is None:
+                        return f"Unable to read archive member: {member.name}"
+                    data = src.read()
+                    dest.write_bytes(data)
+                    os.chmod(dest, 0o500 if (member.mode & 0o111) else 0o400)
+                    continue
+                if member.issym():
+                    # Reject escaping symlinks; do not extract symlinks into regular-file snapshot
+                    target_raw = member.linkname
+                    if not target_raw or target_raw.startswith("/"):
+                        return f"Absolute symlink in archive: {member.name}"
+                    if not norm:
+                        return f"Unsafe symlink member path: {member.name}"
+                    sim = os.path.normpath(os.path.join(os.path.dirname(norm), target_raw))
+                    if sim.startswith("..") or os.path.isabs(sim):
+                        return f"Escaping symlink in archive: {member.name}"
+                    continue
+                # Reject hardlinks, devices, FIFOs, etc.
+                return f"Disallowed tar member type ({member.type!r}) for {member.name}"
+    except (tarfile.TarError, OSError) as exc:
+        return f"Tar extraction error: {exc}"
+    return None
+
+
+def _safe_rmtree(path: Path) -> None:
+    if not path.exists():
+        return
+    for dirpath, dirnames, _ in os.walk(path, followlinks=False):
+        try:
+            os.chmod(dirpath, 0o700)
+        except OSError:
+            pass
+        for d in dirnames:
+            try:
+                os.chmod(Path(dirpath) / d, 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _build_run_cmd_env(extra_pass: list[str]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for k in RUN_CMD_TOOLCHAIN_ENV:
+        if k in os.environ and not is_injection_env(k):
+            env[k] = os.environ[k]
+    if "PATH" not in env:
+        env["PATH"] = LIVE_MINIMAL_PATH
+    for k in extra_pass:
+        if k in os.environ and not is_injection_env(k):
+            env[k] = os.environ[k]
+    return env
+
+
+def _build_live_env(allow_vars: list[str]) -> dict[str, str]:
+    env: dict[str, str] = {
+        "PATH": LIVE_MINIMAL_PATH,
+        "LC_ALL": "C",
+        "LANG": "C.UTF-8",
+    }
+    for k in allow_vars:
+        if k == "DEVFLOW_EXPECTED_HEAD":
+            continue
+        if is_injection_env(k):
+            continue
+        if k in os.environ:
+            env[k] = os.environ[k]
+    return env
+
+
+def _parse_live_profile(
+    profile_path: Path,
+    release_close: bool,
+    args: argparse.Namespace,
+    blockers: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(profile_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": f"Cannot read/parse --live-profile: {exc}"})
+        return None
+    if not isinstance(raw, dict):
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "--live-profile must be a JSON object."})
+        return None
+
+    script_raw = raw.get("script_path")
+    script_norm = normalize_repo_relpath(script_raw) if isinstance(script_raw, str) else None
+    if not script_norm:
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "Profile missing valid repo-relative `script_path`."})
+        return None
+
+    blob_sha = raw.get("script_blob_sha")
+    if release_close:
+        if not isinstance(blob_sha, str) or not HEX40_RE.fullmatch(blob_sha):
+            blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "--release-close requires 40-char lowercase `script_blob_sha` in profile."})
+            return None
+    elif blob_sha is not None and (not isinstance(blob_sha, str) or not HEX40_RE.fullmatch(blob_sha)):
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "Invalid `script_blob_sha` in profile."})
+        return None
+
+    expected_target = raw.get("expected_target")
+    if not isinstance(expected_target, str) or not LIVE_ID_RE.fullmatch(expected_target):
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "Profile missing valid `expected_target`."})
+        return None
+
+    req_checks = raw.get("required_checks")
+    if (
+        not isinstance(req_checks, list)
+        or not req_checks
+        or not all(isinstance(c, str) and LIVE_ID_RE.fullmatch(c) for c in req_checks)
+    ):
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "Profile requires non-empty `required_checks` list of valid check IDs."})
+        return None
+
+    allowed_args = raw.get("allowed_args", [])
+    is_argv_lists = False
+    if isinstance(allowed_args, list) and all(isinstance(x, str) for x in allowed_args):
+        is_argv_lists = False
+    elif isinstance(allowed_args, list) and all(
+        isinstance(x, list) and all(isinstance(a, str) for a in x) for x in allowed_args
+    ):
+        is_argv_lists = True
+    else:
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "Profile `allowed_args` must be list of strings (or list of argv lists)."})
+        return None
+
+    has_allowed_env_key = "allowed_env_vars" in raw
+    allowed_env = raw.get("allowed_env_vars", [])
+    if not isinstance(allowed_env, list) or not all(isinstance(v, str) for v in allowed_env):
+        blockers.append({"code": "INVALID_LIVE_PROFILE", "detail": "Profile `allowed_env_vars` must be list of env var names."})
+        return None
+    if any(is_injection_env(v) or v == "DEVFLOW_EXPECTED_HEAD" for v in allowed_env):
+        blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "Profile `allowed_env_vars` includes disallowed injection/expected-head variable."})
+        return None
+
+    # Validate CLI args against profile
+    if args.live_script:
+        cli_norm = normalize_repo_relpath(args.live_script)
+        if cli_norm != script_norm:
+            blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "CLI --live-script contradicts profile `script_path`."})
+            return None
+    if args.expect_live_target and args.expect_live_target != expected_target:
+        blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "CLI --expect-live-target contradicts profile `expected_target`."})
+        return None
+    if args.expect_live_check:
+        if set(args.expect_live_check) != set(req_checks):
+            blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "CLI --expect-live-check contradicts profile `required_checks`."})
+            return None
+    cli_args = list(args.live_arg or [])
+    if cli_args:
+        if is_argv_lists:
+            if cli_args not in allowed_args:
+                blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "CLI --live-arg sequence not in profile `allowed_args`."})
+                return None
+        else:
+            if any(a not in allowed_args for a in cli_args):
+                blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "CLI --live-arg contains argument not in profile `allowed_args`."})
+                return None
+    cli_env = list(args.live_env_pass or [])
+    if cli_env:
+        if any(is_injection_env(v) or v == "DEVFLOW_EXPECTED_HEAD" for v in cli_env):
+            blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "CLI --live-env-pass includes disallowed variable."})
+            return None
+        if has_allowed_env_key and any(v not in allowed_env for v in cli_env):
+            blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "CLI --live-env-pass includes variable not in profile `allowed_env_vars`."})
+            return None
+
+    return {
+        "script_path": script_norm,
+        "script_blob_sha": blob_sha,
+        "expected_target": expected_target,
+        "required_checks": sorted(set(req_checks)),
+        "allowed_env_vars": allowed_env,
+        "has_allowed_env_key": has_allowed_env_key,
+    }
+
+
+def _execute_live_script(
+    repo: Path,
+    head_sha: str,
+    script_rel: str,
+    expected_blob_sha: str | None,
+    live_args: list[str],
+    expected_checks: list[str],
+    expected_target: str | None,
+    env_allowlist: list[str],
+    live_required: bool,
+    live_profile_bound: bool,
+    ro_snapshot_arg: str | None,
+    require_ro_snapshot: bool,
+    live_timeout: int,
+    blockers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """A1.2: Snapshot-executed verifier-bound live script & zero-uncontrolled-string receipt."""
+    receipt: dict[str, Any] = {
+        "script_path": script_rel,
+        "script_git_blob_sha": None,
+        "live_profile_bound": live_profile_bound,
+        "live_arg_count": len(live_args),
+        "bound_head_sha": head_sha,
+        "exit_code": None,
+        "checks_executed": 0,
+        "expected_check_ids": sorted(set(expected_checks)),
+        "passed_check_ids": [],
+        "live_revision": None,
+        "target_profile": None,
+    }
+    if live_args:
+        receipt["live_args_sha256"] = hashlib.sha256("\0".join(live_args).encode("utf-8")).hexdigest()
+
+    # 1) Verify script is tracked 100755 blob in immutable <head_sha>
+    rc, mode, obj_type, blob_sha, matched = git_ls_tree_entry(repo, head_sha, script_rel)
+    if rc != 0 or matched != script_rel or obj_type != "blob" or not blob_sha:
+        blockers.append({"code": "LIVE_SCRIPT_NOT_TRACKED_EXECUTABLE_BLOB", "script_path": script_rel})
+        return receipt
+    if mode == "100644":
+        blockers.append(
+            {
+                "code": "LIVE_SCRIPT_NOT_EXECUTABLE",
+                "script_path": script_rel,
+                "hint": f"git update-index --chmod=+x {script_rel} && git commit",
+            }
+        )
+        return receipt
+    if mode != "100755":
+        blockers.append({"code": "LIVE_SCRIPT_NOT_TRACKED_EXECUTABLE_BLOB", "script_path": script_rel, "mode": mode})
+        return receipt
+
+    receipt["script_git_blob_sha"] = blob_sha
+    if expected_blob_sha and blob_sha != expected_blob_sha:
+        blockers.append(
+            {
+                "code": "LIVE_SCRIPT_BLOB_MISMATCH",
+                "expected": expected_blob_sha,
+                "actual": blob_sha,
+            }
+        )
+        return receipt
+
+    # 2) Build full immutable manifest from git ls-tree -r -z <head_sha>
+    m_rc, manifest = git_ls_tree_manifest(repo, head_sha)
+    if m_rc != 0 or script_rel not in manifest:
+        blockers.append({"code": "SNAPSHOT_MANIFEST_MISMATCH", "detail": "Unable to build git ls-tree manifest."})
+        return receipt
+
+    # 3) Prepare snapshot (hardened RO mount / non-owner OR local 0700 temp archive)
+    temp_dir: Path | None = None
+    try:
+        if ro_snapshot_arg:
+            snapshot = Path(ro_snapshot_arg).resolve()
+            if not _verify_ro_snapshot_isolation(snapshot):
+                blockers.append(
+                    {
+                        "code": "SNAPSHOT_WRITABLE_BY_PROBE",
+                        "detail": "--live-ro-snapshot must reside on a read-only mount or be owned by a separate non-writable UID.",
+                    }
+                )
+                return receipt
+        else:
+            if require_ro_snapshot:
+                blockers.append(
+                    {
+                        "code": "SNAPSHOT_WRITABLE_BY_PROBE",
+                        "detail": "--require-ro-snapshot requires --live-ro-snapshot on a read-only mount or non-owner UID.",
+                    }
+                )
+                return receipt
+            temp_dir = Path(tempfile.mkdtemp(prefix="devflow-live-"))
+            os.chmod(temp_dir, 0o700)
+            snapshot = temp_dir
+            ext_err = _extract_git_archive_to_snapshot(repo, head_sha, snapshot)
+            if ext_err:
+                blockers.append({"code": "SNAPSHOT_MANIFEST_MISMATCH", "detail": ext_err})
+                return receipt
+
+        # 4) Pre-exec full-tree manifest & blob SHA-1 check
+        pre_err = _check_snapshot_manifest(snapshot, manifest, "SNAPSHOT_MANIFEST_MISMATCH")
+        if pre_err:
+            blockers.append(pre_err)
+            return receipt
+        if git_blob_sha1(snapshot / script_rel) != blob_sha:
+            blockers.append({"code": "SNAPSHOT_MANIFEST_MISMATCH", "detail": "Extracted live script blob SHA mismatch."})
+            return receipt
+
+        # 5) Launch probe with clean minimal env & process-group timeout (35s SIGTERM grace)
+        live_env = _build_live_env(env_allowlist)
+        timed_out = False
+        proc = subprocess.Popen(
+            [str(snapshot / script_rel), *live_args],
+            cwd=str(snapshot),
+            shell=False,
+            env=live_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=live_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=LIVE_SIGTERM_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout_text, stderr_text = proc.communicate()
+
+        exit_code = proc.returncode if proc.returncode is not None else -1
+        receipt["exit_code"] = exit_code
+        if timed_out:
+            blockers.append({"code": "LIVE_SCRIPT_TIMEOUT", "timeout_seconds": live_timeout})
+
+        # 6) Post-exec full-tree snapshot & repo worktree integrity
+        post_err = _check_snapshot_manifest(snapshot, manifest, "SNAPSHOT_MUTATED_DURING_RUN")
+        if post_err:
+            blockers.append(post_err)
+    finally:
+        if temp_dir is not None:
+            _safe_rmtree(temp_dir)
+
+    if git_rev_parse(repo, "HEAD") != head_sha:
+        blockers.append({"code": "POST_RUN_HEAD_CHANGED"})
+    post_rc, post_dirty = git_status_porcelain_z(repo)
+    if post_rc != 0 or post_dirty:
+        blockers.append({"code": "POST_RUN_WORKTREE_DIRTY"})
+
+    # 7) Full 11-pattern secret scan on stdout + stderr (pattern type only, zero sample bytes)
+    live_secret_types = scan_runtime_secrets(f"{stdout_text}\n{stderr_text}")
+    if live_secret_types:
+        blockers.append({"code": "SECRET_IN_LIVE_OUTPUT", "types": live_secret_types})
+
+    # 8) Unconditional exit_code != 0 veto
+    if exit_code != 0 and not timed_out:
+        blockers.append({"code": "LIVE_SCRIPT_FAILED", "exit_code": exit_code})
+
+    # 9) Parse stdout ONLY for strictly anchored DEVFLOW_LIVE_* protocol lines
+    passed_checks: list[str] = []
+    passed_seen: set[str] = set()
+    checks_decl: list[int] = []
+    revisions: list[str] = []
+    targets: list[str] = []
+    protocol_conflict = False
+    rev_bad = False
+    target_bad = False
+
+    for raw_line in stdout_text.splitlines():
+        if raw_line.startswith("DEVFLOW_LIVE_CHECK_PASS="):
+            val = raw_line.split("=", 1)[1]
+            if not LIVE_ID_RE.fullmatch(val):
+                protocol_conflict = True
+            elif val in passed_seen:
+                protocol_conflict = True
+            else:
+                passed_seen.add(val)
+                passed_checks.append(val)
+        elif raw_line.startswith("DEVFLOW_LIVE_CHECKS="):
+            val = raw_line.split("=", 1)[1]
+            if not re.fullmatch(r"\d+", val):
+                protocol_conflict = True
+            else:
+                checks_decl.append(int(val))
+        elif raw_line.startswith("DEVFLOW_LIVE_REVISION="):
+            val = raw_line.split("=", 1)[1]
+            if not HEX40_RE.fullmatch(val):
+                rev_bad = True
+            else:
+                revisions.append(val)
+        elif raw_line.startswith("DEVFLOW_LIVE_TARGET="):
+            val = raw_line.split("=", 1)[1]
+            if not LIVE_ID_RE.fullmatch(val):
+                target_bad = True
+            else:
+                targets.append(val)
+
+    if protocol_conflict or len(checks_decl) > 1 or len(revisions) > 1 or len(targets) > 1:
+        blockers.append({"code": "LIVE_PROTOCOL_CONFLICT"})
+
+    if not checks_decl or checks_decl[0] <= 0 or len(passed_checks) == 0:
+        blockers.append({"code": "LIVE_CHECKS_UNVERIFIED"})
+    else:
+        receipt["checks_executed"] = checks_decl[0]
+        if checks_decl[0] != len(passed_checks):
+            blockers.append(
+                {
+                    "code": "LIVE_CHECK_COUNT_MISMATCH",
+                    "declared": checks_decl[0],
+                    "actual": len(passed_checks),
+                }
+            )
+
+    live_rev = revisions[0] if len(revisions) == 1 else None
+    if rev_bad:
+        blockers.append({"code": "LIVE_REVISION_MISMATCH"})
+    elif live_rev is None:
+        if live_required:
+            blockers.append({"code": "MISSING_LIVE_REVISION"})
+    else:
+        receipt["live_revision"] = live_rev
+        if live_rev != head_sha:
+            blockers.append({"code": "LIVE_REVISION_MISMATCH", "expected": head_sha, "actual": live_rev})
+
+    live_target = targets[0] if len(targets) == 1 else None
+    if target_bad:
+        blockers.append({"code": "LIVE_TARGET_MISMATCH"})
+    elif live_target is None:
+        if live_required:
+            blockers.append({"code": "MISSING_LIVE_TARGET"})
+
+    # 10) Verifier reconciliation: exact set equality & exact target equality
+    expected_set = set(expected_checks)
+    if live_required and not expected_set:
+        blockers.append({"code": "MISSING_VERIFIER_LIVE_EXPECTATIONS"})
+    if live_required and not expected_target:
+        blockers.append({"code": "MISSING_VERIFIER_LIVE_TARGET"})
+
+    if expected_set:
+        missing_checks = sorted(expected_set - passed_seen)
+        extra_checks = sorted(passed_seen - expected_set)
+        if missing_checks:
+            blockers.append({"code": "MISSING_REQUIRED_LIVE_CHECK", "missing": missing_checks})
+        if extra_checks:
+            blockers.append({"code": "UNAPPROVED_LIVE_CHECK_ID", "count": len(extra_checks)})
+        # Only verifier-approved IDs can ever enter receipt
+        receipt["passed_check_ids"] = [c for c in passed_checks if c in expected_set]
+    else:
+        receipt["passed_check_ids"] = []
+
+    if expected_target:
+        if live_target != expected_target:
+            if not target_bad:
+                blockers.append({"code": "LIVE_TARGET_MISMATCH"})
+        else:
+            receipt["target_profile"] = expected_target
+
+    return receipt
+
+
+def mode_close(args: argparse.Namespace) -> dict[str, Any]:
+    """Hard release closeout gate (v3.2)."""
+    repo = Path(args.repo).resolve()
+    ledger_repo = Path(args.ledger_repo).resolve() if args.ledger_repo else repo
+    is_dual_repo = ledger_repo != repo
+    release_close = bool(getattr(args, "release_close", False))
+    compat_legacy = bool(getattr(args, "compat_legacy", False))
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    # 1) Single-resolution immutable HEAD SHAs
     head_sha = git_rev_parse(repo, "HEAD")
     if not head_sha:
         blockers.append({"code": "NO_HEAD_COMMIT", "detail": "Unable to resolve git HEAD"})
 
+    ledger_head = git_rev_parse(ledger_repo, "HEAD") if is_dual_repo else head_sha
+    if is_dual_repo and not ledger_head:
+        blockers.append({"code": "NO_HEAD_COMMIT", "detail": "Unable to resolve ledger git HEAD"})
+
+    # 2) Preconditions (fail-closed BEFORE launching --run-cmd or --live-script)
+    impl_rc, impl_dirty_entries = git_status_porcelain_z(repo)
+    if impl_rc != 0:
+        blockers.append({"code": "DIRTY_WORKTREE", "detail": f"git status failed (rc={impl_rc})"})
+    elif impl_dirty_entries:
+        sample = [f"{xy} {p}" for xy, p, _ in impl_dirty_entries[:10]]
+        blockers.append(
+            {
+                "code": "DIRTY_WORKTREE",
+                "detail": f"Implementation repo has {len(impl_dirty_entries)} uncommitted/untracked entries; closeout requires clean immutable commit.",
+                "sample": sample,
+            }
+        )
+
+    if release_close and not args.expected_head:
+        blockers.append({"code": "MISSING_EXPECTED_HEAD", "detail": "--release-close requires --expected-head."})
     if args.expected_head and head_sha:
         expected_resolved = git_rev_parse(repo, args.expected_head) or args.expected_head.strip()
         if not head_sha.startswith(expected_resolved) and expected_resolved != head_sha:
@@ -662,73 +2096,114 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         base_sha = git_rev_parse(repo, args.base)
         if not base_sha:
             blockers.append({"code": "INVALID_BASE_REF", "base": args.base})
+    elif release_close:
+        blockers.append({"code": "MISSING_RELEASE_BASE", "detail": "--release-close requires --base."})
 
-    ledger_info: dict[str, Any] | None = None
-    if ledger_repo != repo:
-        l_dirty = git_status_porcelain(ledger_repo)
-        l_head = git_rev_parse(ledger_repo, "HEAD")
-        ledger_info = {"repo": str(ledger_repo), "head_sha": l_head, "dirty_files": len(l_dirty)}
-        if l_dirty:
+    if is_dual_repo:
+        if release_close and not args.expected_ledger_head:
             blockers.append(
                 {
-                    "code": "DIRTY_LEDGER_WORKTREE",
-                    "detail": f"Ledger repo has {len(l_dirty)} uncommitted entries.",
-                    "sample": l_dirty[:10],
+                    "code": "MISSING_OR_MISMATCHED_LEDGER_HEAD",
+                    "detail": "--release-close in dual-repo mode requires --expected-ledger-head.",
                 }
             )
+        elif args.expected_ledger_head and ledger_head:
+            exp_l = git_rev_parse(ledger_repo, args.expected_ledger_head) or args.expected_ledger_head.strip()
+            if not ledger_head.startswith(exp_l) and exp_l != ledger_head:
+                blockers.append(
+                    {
+                        "code": "MISSING_OR_MISMATCHED_LEDGER_HEAD" if release_close else "STALE_OR_MISMATCHED_LEDGER_SHA",
+                        "expected": args.expected_ledger_head,
+                        "actual_head": ledger_head,
+                    }
+                )
 
-    rerun_evidence: dict[str, Any] | None = None
-    if not args.run_cmd:
+    # Pinned --sprint verification
+    sprint_path: Path | None = None
+    sprint_owner_repo = ledger_repo if is_dual_repo else repo
+    sprint_owner_head = ledger_head if is_dual_repo else head_sha
+    if args.sprint:
+        sprint_path = Path(args.sprint)
+        if sprint_owner_head:
+            s_err, _ = _verify_pinned_file(sprint_owner_repo, sprint_owner_head, sprint_path)
+            if s_err is not None:
+                blockers.append(
+                    {
+                        "code": "UNPINNED_OR_MODIFIED_SPRINT_DOC",
+                        "detail": f"--sprint must reside inside {sprint_owner_repo} and match its tracked blob in HEAD.",
+                    }
+                )
+    elif release_close:
         blockers.append(
             {
-                "code": "MISSING_INDEPENDENT_RERUN",
-                "detail": "Closeout requires --run-cmd '<native_test_cmd>' executed against clean HEAD.",
+                "code": "UNPINNED_OR_MODIFIED_SPRINT_DOC",
+                "detail": "--release-close requires a pinned --sprint document.",
             }
         )
-    else:
-        rc, out, err = run_cmd(args.run_cmd, repo, shell=True)
-        combined = f"{out}\n{err}".strip()
-        parsed = parse_test_output(combined)
-        rerun_evidence = {
-            "cmd": args.run_cmd,
-            "bound_head_sha": head_sha,
-            "exit_code": rc,
-            "executed_count": parsed["executed_count"],
-            "skipped_count": parsed["skipped_count"],
-            "tail": combined.splitlines()[-15:],
-        }
-        if rc != 0:
-            blockers.append({"code": "TEST_COMMAND_FAILED", "exit_code": rc, "cmd": args.run_cmd})
-        if parsed["executed_count"] is None:
-            blockers.append(
-                {
-                    "code": "EXECUTION_COUNT_UNVERIFIED",
-                    "detail": "Test command produced no recognized execution count; use a standard runner summary or emit DEVFLOW_TESTS_EXECUTED=<N> (N > 0).",
-                }
-            )
-        elif parsed["executed_count"] == 0:
-            blockers.append(
-                {
-                    "code": "ZERO_TESTS_EXECUTED",
-                    "detail": "Test command exited 0 but executed 0 tests.",
-                }
-            )
-        if parsed["skipped_count"] > 0 and not args.allow_skip:
-            blockers.append(
-                {
-                    "code": "UNEXEMPTED_SKIP_IN_TEST_OUTPUT",
-                    "skipped_count": parsed["skipped_count"],
-                    "detail": "Skipped tests are not counted as PASS unless explicitly exempted via --allow-skip.",
-                }
-            )
 
-    # Diff range inspection (warnings only on heuristics; hard blocker if git diff itself fails)
+    # A1.3 Active governance scope & loaded-input pinning (dual-repo ledger AND single-repo)
+    gov_info = check_active_governance(
+        gov_repo=ledger_repo if is_dual_repo else repo,
+        gov_head_sha=ledger_head if is_dual_repo else head_sha,
+        sprint_path=sprint_path,
+        is_separate_ledger=is_dual_repo,
+        blockers=blockers,
+        warnings=warnings,
+    )
+    ledger_info: dict[str, Any] | None = (
+        {"repo": gov_info["repo"], "head_sha": gov_info["head_sha"], "dirty_files": gov_info["dirty_files"]}
+        if is_dual_repo
+        else None
+    )
+
+    # Validate --live-profile & CLI live options
+    profile: dict[str, Any] | None = None
+    if args.live_profile:
+        profile = _parse_live_profile(Path(args.live_profile), release_close, args, blockers)
+
+    live_timeout = getattr(args, "live_timeout", 180)
+    if not isinstance(live_timeout, int) or live_timeout <= 0:
+        blockers.append({"code": "INVALID_LIVE_TIMEOUT", "detail": "--live-timeout must be a positive integer."})
+
+    # Pre-execution secret scan on --run-cmd & --live-arg
+    if args.run_cmd:
+        rc_sec = scan_runtime_secrets(args.run_cmd)
+        if rc_sec:
+            blockers.append({"code": "SECRET_IN_RUN_CMD", "types": rc_sec})
+
+    live_args = list(args.live_arg or [])
+    if live_args:
+        la_sec = scan_runtime_secrets("\n".join(live_args))
+        if la_sec:
+            blockers.append({"code": "SECRET_IN_LIVE_ARGS", "types": la_sec})
+
+    # Validate standalone --live-script relpath & --live-env-pass injection hygiene
+    effective_live_script: str | None = profile["script_path"] if profile else None
+    if not profile and args.live_script:
+        norm_s = normalize_repo_relpath(args.live_script)
+        if not norm_s:
+            blockers.append({"code": "LIVE_SCRIPT_NOT_TRACKED_EXECUTABLE_BLOB", "detail": "Invalid --live-script path."})
+        else:
+            effective_live_script = norm_s
+    if not profile and args.live_env_pass:
+        if any(is_injection_env(v) or v == "DEVFLOW_EXPECTED_HEAD" for v in args.live_env_pass):
+            blockers.append({"code": "LIVE_PROFILE_CONFLICT", "detail": "Disallowed variable in --live-env-pass."})
+
+    preconditions_failed = len(blockers) > 0
+
+    # 3) Diff range inspection using immutable <base_sha>..<head_sha>
+    diff_files: list[str] = []
     if base_sha and head_sha:
+        nf_rc, diff_files = git_diff_name_only(repo, base_sha, head_sha)
+        if nf_rc != 0:
+            blockers.append({"code": "GIT_DIFF_FAILED", "detail": "git diff --name-only failed"})
         d_rc, d_out, d_err = run_cmd(["git", "diff", f"{base_sha}..{head_sha}"], repo)
         if d_rc != 0:
             blockers.append({"code": "GIT_DIFF_FAILED", "detail": d_err.strip()})
         else:
             d_stats = analyze_diff_text(d_out)
+            if not diff_files:
+                diff_files = d_stats["touched_files"]
             if d_stats["skip_hits"]:
                 warnings.append(
                     {
@@ -771,7 +2246,152 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
 
-    # Doc cursor hygiene checks (warnings only — never hard-block)
+    # 4) Design propagation & live-verification trigger predicate (T1-T6)
+    design_res: dict[str, Any] | None = None
+    if args.sprint:
+        design_res = mode_design(args)
+        for b in design_res["blockers"]:
+            blockers.append(b)
+
+    sprint_type = design_res.get("sprint_type") if design_res else None
+    packs_meta = design_res.get("packs", []) if design_res else []
+    has_deploy_pack_type = any(p.get("pack_type") in ("deploy_gate", "production_change") for p in packs_meta)
+    has_t3_non_research = any(p.get("tier") == "T3" and p.get("pack_type") != "research_only" for p in packs_meta)
+    deploy_touched = deploy_manifest_touched(diff_files)
+
+    live_reasons: list[str] = []
+    if args.require_live or args.live_profile:
+        live_reasons.append("T1_EXPLICIT_REQUIRE_OR_PROFILE")
+    if sprint_type == "production":
+        live_reasons.append("T2_SPRINT_TYPE_PRODUCTION")
+    if has_deploy_pack_type:
+        live_reasons.append("T3_DEPLOY_OR_PROD_PACK_TYPE")
+    if (not compat_legacy) and bool(args.sprint) and has_t3_non_research and deploy_touched:
+        live_reasons.append("T4_T3_DEPLOY_MANIFEST_DIFF")
+    if (not compat_legacy) and (not args.sprint) and deploy_touched:
+        live_reasons.append("T5_UNSCOPED_DEPLOY_MANIFEST_DIFF")
+
+    live_required = len(live_reasons) > 0
+    has_live_invocation = bool(effective_live_script or args.live_profile or args.live_script)
+
+    if (not compat_legacy) and bool(args.sprint) and has_t3_non_research and (not args.base) and (not has_live_invocation):
+        blockers.append(
+            {
+                "code": "MISSING_BASE_FOR_T3_CLOSE",
+                "detail": "T3 non-research sprint close without --base cannot assess deploy manifest changes.",
+            }
+        )
+
+    if live_required and not has_live_invocation:
+        blockers.append(
+            {
+                "code": "MISSING_LIVE_VERIFICATION",
+                "reasons": live_reasons,
+                "deploy_manifests": deploy_touched[:15],
+                "detail": "Deploy/production sprint requires verifier-bound --live-script / --live-profile execution on clean HEAD.",
+            }
+        )
+    if release_close and live_required and not args.live_profile:
+        blockers.append(
+            {
+                "code": "MISSING_VERIFIER_LIVE_PROFILE",
+                "reasons": live_reasons,
+                "detail": "--release-close requires verifier-owned --live-profile when live verification is required.",
+            }
+        )
+
+    # 5) Independent test rerun (`--run-cmd`) with minimal toolchain env, cmd_sha256 only, zero tail
+    rerun_evidence: dict[str, Any] | None = None
+    if not args.run_cmd:
+        blockers.append(
+            {
+                "code": "MISSING_INDEPENDENT_RERUN",
+                "detail": "Closeout requires --run-cmd '<native_test_cmd>' executed against clean HEAD.",
+            }
+        )
+    elif preconditions_failed:
+        blockers.append(
+            {
+                "code": "RUN_SKIPPED_PRECONDITION_FAILED",
+                "detail": "Skipped --run-cmd because closeout preconditions failed.",
+            }
+        )
+    else:
+        cmd_sha256 = hashlib.sha256(args.run_cmd.encode("utf-8")).hexdigest()
+        run_env = _build_run_cmd_env(list(args.run_env_pass or []))
+        rc, out, err = run_cmd(args.run_cmd, repo, shell=True, env=run_env)
+        combined = f"{out}\n{err}".strip()
+        parsed = parse_test_output(combined)
+        rerun_evidence = {
+            "cmd_sha256": cmd_sha256,
+            "bound_head_sha": head_sha,
+            "exit_code": rc,
+            "executed_count": parsed["executed_count"],
+            "skipped_count": parsed["skipped_count"],
+        }
+        test_secret_types = scan_runtime_secrets(combined)
+        if test_secret_types:
+            blockers.append({"code": "SECRET_IN_TEST_OUTPUT", "types": test_secret_types})
+        if rc != 0:
+            blockers.append({"code": "TEST_COMMAND_FAILED", "exit_code": rc, "cmd_sha256": cmd_sha256})
+        if parsed["executed_count"] is None:
+            blockers.append(
+                {
+                    "code": "EXECUTION_COUNT_UNVERIFIED",
+                    "detail": "Test command produced no recognized execution count; use a standard runner summary or emit DEVFLOW_TESTS_EXECUTED=<N> (N > 0).",
+                }
+            )
+        elif parsed["executed_count"] == 0:
+            blockers.append(
+                {
+                    "code": "ZERO_TESTS_EXECUTED",
+                    "detail": "Test command exited 0 but executed 0 tests.",
+                }
+            )
+        if parsed["skipped_count"] > 0 and not args.allow_skip:
+            blockers.append(
+                {
+                    "code": "UNEXEMPTED_SKIP_IN_TEST_OUTPUT",
+                    "skipped_count": parsed["skipped_count"],
+                    "detail": "Skipped tests are not counted as PASS unless explicitly exempted via --allow-skip.",
+                }
+            )
+
+    # 6) Direct snapshot-executed `--live-script`
+    live_evidence: dict[str, Any] | None = None
+    if has_live_invocation:
+        if preconditions_failed or not head_sha or not effective_live_script:
+            blockers.append(
+                {
+                    "code": "LIVE_SKIPPED_PRECONDITION_FAILED",
+                    "detail": "Skipped --live-script because closeout preconditions failed.",
+                }
+            )
+        else:
+            expected_checks = profile["required_checks"] if profile else list(args.expect_live_check or [])
+            expected_target = profile["expected_target"] if profile else args.expect_live_target
+            if profile:
+                env_allowlist = list(args.live_env_pass or profile["allowed_env_vars"])
+            else:
+                env_allowlist = list(args.live_env_pass or [])
+            live_evidence = _execute_live_script(
+                repo=repo,
+                head_sha=head_sha,
+                script_rel=effective_live_script,
+                expected_blob_sha=profile["script_blob_sha"] if profile else None,
+                live_args=live_args,
+                expected_checks=expected_checks,
+                expected_target=expected_target,
+                env_allowlist=env_allowlist,
+                live_required=live_required,
+                live_profile_bound=profile is not None,
+                ro_snapshot_arg=args.live_ro_snapshot,
+                require_ro_snapshot=bool(args.require_ro_snapshot),
+                live_timeout=live_timeout,
+                blockers=blockers,
+            )
+
+    # 7) Doc cursor hygiene checks (warnings only — never hard-block)
     progress = ledger_repo / "docs/task/progress.md"
     if progress.is_file():
         lines = len(progress.read_text(encoding="utf-8", errors="ignore").splitlines())
@@ -797,19 +2417,26 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
 
-    if args.sprint:
-        design_res = mode_design(args)
-        for b in design_res["blockers"]:
-            blockers.append(b)
-
     ok = len(blockers) == 0
+    formal_release_bound = bool(
+        release_close
+        and ok
+        and args.sprint
+        and base_sha
+        and args.expected_head
+        and ((not is_dual_repo) or args.expected_ledger_head)
+    )
     return {
         "mode": "close",
         "repo": str(repo),
         "base_sha": base_sha,
         "head_sha": head_sha,
+        "formal_release_bound": formal_release_bound,
+        "live_required": live_required,
+        "live_required_reasons": live_reasons,
         "ledger": ledger_info,
         "rerun": rerun_evidence,
+        "live": live_evidence,
         "verdict_cap": "Complete" if ok else "Partial",
         "ok": ok,
         "blockers": blockers,
@@ -826,11 +2453,34 @@ def main() -> int:
     parser.add_argument("--base", default=None, help="Base git ref / SHA")
     parser.add_argument("--head", default=None, help="Candidate git ref / SHA or WORKTREE (diff mode)")
     parser.add_argument("--expected-head", default=None, help="Expected candidate SHA to bind against HEAD (close mode)")
+    parser.add_argument("--expected-ledger-head", default=None, help="Expected immutable SHA of --ledger-repo (close mode)")
+    parser.add_argument("--release-close", action="store_true", help="Enforce formal Sprint release bindings for Complete (close mode)")
     parser.add_argument("--run-cmd", default=None, help="Native test command to execute mechanically (close mode)")
+    parser.add_argument("--run-env-pass", action="append", default=[], help="Explicit non-injection env var name to pass into --run-cmd")
     parser.add_argument("--allow-skip", action="store_true", help="Explicitly exempt skipped tests in close mode")
     parser.add_argument("--compat-legacy", action="store_true", help="Allow pre-v3 sprint docs without strict per-Pack Tier/8-element fields")
+    parser.add_argument("--live-profile", default=None, help="Verifier-owned live probe profile JSON path (close mode)")
+    parser.add_argument("--live-script", default=None, help="Git-tracked executable live probe relative path (close mode)")
+    parser.add_argument("--live-arg", action="append", default=[], help="Non-secret argument passed to --live-script (close mode)")
+    parser.add_argument("--expect-live-check", action="append", default=[], help="Required live check ID (close mode)")
+    parser.add_argument("--expect-live-target", default=None, help="Required live deployment target ID (close mode)")
+    parser.add_argument("--live-env-pass", action="append", default=[], help="Explicit non-injection env var name to forward to --live-script")
+    parser.add_argument("--live-ro-snapshot", default=None, help="Pre-mounted read-only or non-owner snapshot directory (close mode)")
+    parser.add_argument("--require-ro-snapshot", action="store_true", help="Fail closed unless live snapshot is kernel-RO or non-owner unwritable")
+    parser.add_argument("--live-timeout", type=int, default=180, help="Live script timeout in seconds (close mode)")
+    parser.add_argument("--require-live", action="store_true", help="Require passing live verification (close mode)")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
-    args = parser.parse_args()
+    raw_argv = sys.argv[1:]
+    norm_argv: list[str] = []
+    i = 0
+    while i < len(raw_argv):
+        if raw_argv[i] == "--live-arg" and i + 1 < len(raw_argv):
+            norm_argv.append(f"--live-arg={raw_argv[i + 1]}")
+            i += 2
+        else:
+            norm_argv.append(raw_argv[i])
+            i += 1
+    args = parser.parse_args(norm_argv)
 
     if args.mode == "design":
         res = mode_design(args)

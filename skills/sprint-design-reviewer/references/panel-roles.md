@@ -27,7 +27,7 @@
   - Distinguishes unit tests (mocked) from real-dependency integration tests and runtime/assembly verification (`selfcheck`, container/DB smoke, canary).
   - Each Pack's DoD maps to concrete positive + negative tests; zero reliance on "manual check only" without justification; explicit 0-SKIP standard.
   - Blast radius, top failure modes, observability/alerting, and rollback path (`git revert` / feature flag / DB compatibility) are documented for every `T3` Pack.
-  - **Rollout Veto**: If a `T3` Pack lacks rollback safety or verifiable acceptance criteria on a production path, issue `NO-GO` with exact evidence required to clear the block.
+  - **Rollout Veto**: If a `T3` Pack lacks rollback safety or verifiable acceptance criteria on a production path, issue `NO-GO` with exact evidence required to clear the block. For `T3` stateful migrations, cutovers, permission/policy tightening, or **production default-config** changes, `COUNT(*)` and `/health=200` are strictly `PROXY` signals: missing an **Operational Parity** probe on live active entities triggers `NO-GO`, and for non-additive permission/policy tightening, missing a pre-cutover **`ALLOW -> DENY` impact diff** also triggers `NO-GO`.
 
 ## Shared Finding Format
 ```text

@@ -32,6 +32,7 @@
 
 ```markdown
 ### Pack: sample-change (Tier: T3)
+- Pack type: `deploy_gate`
 - **WHY**: 量化问题与目标收益
 - **WHAT**: 交付行为与影响（`pass -> 生效路径` / `fail -> 止损冻结`）
 - **WHERE**: `src/example_module.py` (to-create), `tests/test_example.py` (to-create)
