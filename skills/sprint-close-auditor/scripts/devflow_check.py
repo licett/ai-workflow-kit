@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
-import io
 import json
 import os
 import re
@@ -25,8 +24,8 @@ import signal
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -258,7 +257,7 @@ def git_ls_tree_entry(repo: Path, rev: str, relpath: str) -> tuple[int, str | No
 
 
 def git_ls_tree_manifest(repo: Path, rev: str) -> tuple[int, dict[str, tuple[str, str]]]:
-    """Return all tracked regular files (100644/100755) in `<rev>` as `{relpath: (mode, blob_sha)}`."""
+    """Return tracked regular files (100644/100755) and symlinks (120000) in `<rev>` as `{relpath: (mode, blob_sha)}`."""
     rc, out, _ = run_cmd(["git", "--literal-pathspecs", "ls-tree", "-r", "-z", rev], repo)
     if rc != 0:
         return rc, {}
@@ -271,7 +270,7 @@ def git_ls_tree_manifest(repo: Path, rev: str) -> tuple[int, dict[str, tuple[str
         if len(parts) != 3:
             continue
         mode, obj_type, sha = parts
-        if obj_type == "blob" and mode in ("100644", "100755"):
+        if obj_type == "blob" and mode in ("100644", "100755", "120000"):
             manifest[path] = (mode, sha)
     return 0, manifest
 
@@ -1473,30 +1472,49 @@ def check_active_governance(
     }
 
 
+def _symlink_target_safe(relpath: str, link_target: str, snap_resolved: Path) -> bool:
+    """Return True iff `link_target` is relative, NUL-free, and stays within `snap_resolved`."""
+    if not link_target or "\0" in link_target or link_target.startswith("/") or re.match(r"^[A-Za-z]:", link_target):
+        return False
+    sim = os.path.normpath(os.path.join(os.path.dirname(relpath), link_target))
+    if sim == ".." or sim.startswith("../") or os.path.isabs(sim):
+        return False
+    try:
+        resolved = (snap_resolved / relpath).parent.joinpath(link_target).resolve()
+    except OSError:
+        return False
+    return _path_is_within(resolved, snap_resolved)
+
+
 def _check_snapshot_manifest(
     snapshot: Path,
     manifest: dict[str, tuple[str, str]],
     err_code: str,
 ) -> dict[str, Any] | None:
-    """Verify snapshot contains zero .git, zero symlinks/special files, exact manifest paths, and exact Git blob SHA-1s."""
+    """Verify snapshot contains zero .git, exact manifest paths (100644/100755/120000), safe symlinks, and exact Git blob SHA-1s."""
+    snap_resolved = snapshot.resolve()
     if (snapshot / ".git").exists() or (snapshot / ".git").is_symlink():
         return {"code": err_code, "detail": "Snapshot unexpectedly contains .git entry."}
 
     found_paths: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(snapshot, followlinks=False):
         dp = Path(dirpath)
-        for dname in dirnames:
+        for dname in list(dirnames):
             d_full = dp / dname
-            if dname == ".git" or d_full.is_symlink():
-                return {"code": err_code, "detail": f"Disallowed directory/symlink in snapshot: {dname}"}
+            if dname == ".git":
+                return {"code": err_code, "detail": "Disallowed .git directory in snapshot."}
+            if d_full.is_symlink():
+                rel = d_full.relative_to(snapshot).as_posix()
+                found_paths.add(rel)
+                dirnames.remove(dname)
         for fname in filenames:
             f_full = dp / fname
             try:
                 st = os.lstat(f_full)
             except OSError:
                 return {"code": err_code, "detail": f"Unable to stat snapshot entry: {fname}"}
-            if not stat.S_ISREG(st.st_mode):
-                return {"code": err_code, "detail": f"Non-regular file in snapshot: {fname}"}
+            if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                return {"code": err_code, "detail": f"Non-regular/non-symlink entry in snapshot: {fname}"}
             rel = f_full.relative_to(snapshot).as_posix()
             found_paths.add(rel)
 
@@ -1511,14 +1529,31 @@ def _check_snapshot_manifest(
             "extra_sample": extra,
         }
 
-    for rel, (_, expected_sha) in manifest.items():
-        actual_sha = git_blob_sha1(snapshot / rel)
-        if actual_sha != expected_sha:
-            return {
-                "code": err_code,
-                "detail": f"Snapshot file blob SHA mismatch for `{rel}`.",
-                "path": rel,
-            }
+    for rel, (expected_mode, expected_sha) in manifest.items():
+        entry_path = snapshot / rel
+        try:
+            st = os.lstat(entry_path)
+        except OSError:
+            return {"code": err_code, "detail": f"Missing snapshot entry `{rel}`.", "path": rel}
+        if expected_mode == "120000":
+            if not stat.S_ISLNK(st.st_mode):
+                return {"code": err_code, "detail": f"Expected symlink for `{rel}`.", "path": rel}
+            link_target = os.readlink(entry_path)
+            if not _symlink_target_safe(rel, link_target, snap_resolved):
+                return {"code": "LIVE_SCRIPT_SYMLINK_FORBIDDEN", "detail": f"Escaping symlink `{rel}` in snapshot.", "path": rel}
+            actual_sha = git_blob_sha1_bytes(link_target.encode("utf-8", errors="surrogateescape"))
+            if actual_sha != expected_sha:
+                return {"code": err_code, "detail": f"Snapshot symlink blob SHA mismatch for `{rel}`.", "path": rel}
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                return {"code": err_code, "detail": f"Expected regular file for `{rel}`.", "path": rel}
+            actual_sha = git_blob_sha1(entry_path)
+            if actual_sha != expected_sha:
+                return {
+                    "code": err_code,
+                    "detail": f"Snapshot file blob SHA mismatch for `{rel}`.",
+                    "path": rel,
+                }
     return None
 
 
@@ -1560,70 +1595,148 @@ def _verify_ro_snapshot_isolation(snapshot: Path) -> bool:
     return True
 
 
-def _extract_git_archive_to_snapshot(repo: Path, head_sha: str, snapshot: Path) -> str | None:
-    """Extract `git archive --format=tar <head_sha>` via manual safe tarfile whitelist.
+def _read_exact(stream: Any, size: int) -> bytes | None:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _materialize_snapshot_from_git(
+    repo: Path,
+    manifest: dict[str, tuple[str, str]],
+    snapshot: Path,
+) -> tuple[str | None, str | None]:
+    """Materialize immutable snapshot directly from Git object store via single `git cat-file --batch`.
+    Immune to `.gitattributes` (`export-ignore`, `export-subst`, `eol=crlf`); zero `.git/` dir.
     Files get 0500/0400, subdirs stay 0700 so finally cleanup succeeds cleanly.
-    Returns error detail string on failure, None on success.
+    Returns `(error_code, detail)` where `error_code` is None on success.
     """
-    proc = subprocess.run(
-        ["git", "archive", "--format=tar", head_sha],
+    snap_resolved = snapshot.resolve()
+    items = sorted(manifest.items())
+
+    for relpath, _ in items:
+        norm = normalize_repo_relpath(relpath)
+        if norm != relpath or ".git" in relpath.split("/"):
+            return "SNAPSHOT_MANIFEST_MISMATCH", f"Unsafe manifest path: {relpath}"
+        if not _path_is_within(snap_resolved / relpath, snap_resolved):
+            return "SNAPSHOT_MANIFEST_MISMATCH", f"Manifest path escapes snapshot: {relpath}"
+
+    if not items:
+        return None, None
+
+    proc = subprocess.Popen(
+        ["git", "cat-file", "--batch"],
         cwd=str(repo),
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    if proc.returncode != 0:
-        return f"git archive failed (rc={proc.returncode}): {proc.stderr.decode('utf-8', errors='ignore').strip()}"
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
-    snap_resolved = snapshot.resolve()
+    def _feed_stdin() -> None:
+        try:
+            for _, (_, sha) in items:
+                proc.stdin.write(f"{sha}\n".encode("ascii"))
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=_feed_stdin, daemon=True)
+    feeder.start()
+
+    err_code: str | None = None
+    err_detail: str | None = None
+    symlink_entries: list[tuple[str, str]] = []
     try:
-        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
-            for member in tf.getmembers():
-                # Skip PAX global/extended metadata headers
-                if member.type in (tarfile.XGLTYPE, tarfile.XHDTYPE):
-                    continue
-                norm = normalize_repo_relpath(member.name.rstrip("/"))
-                if member.isdir():
-                    if not member.name or member.name in (".", "./"):
-                        continue
-                    if not norm:
-                        return f"Unsafe archive directory path: {member.name}"
-                    dest_dir = snap_resolved / norm
-                    if not _path_is_within(dest_dir, snap_resolved):
-                        return f"Archive directory escapes snapshot: {member.name}"
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    os.chmod(dest_dir, 0o700)
-                    continue
-                if member.isreg():
-                    if not norm:
-                        return f"Unsafe archive file path: {member.name}"
-                    dest = snap_resolved / norm
-                    if not _path_is_within(dest, snap_resolved):
-                        return f"Archive file escapes snapshot: {member.name}"
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    os.chmod(dest.parent, 0o700)
-                    src = tf.extractfile(member)
-                    if src is None:
-                        return f"Unable to read archive member: {member.name}"
-                    data = src.read()
-                    dest.write_bytes(data)
-                    os.chmod(dest, 0o500 if (member.mode & 0o111) else 0o400)
-                    continue
-                if member.issym():
-                    # Reject escaping symlinks; do not extract symlinks into regular-file snapshot
-                    target_raw = member.linkname
-                    if not target_raw or target_raw.startswith("/"):
-                        return f"Absolute symlink in archive: {member.name}"
-                    if not norm:
-                        return f"Unsafe symlink member path: {member.name}"
-                    sim = os.path.normpath(os.path.join(os.path.dirname(norm), target_raw))
-                    if sim.startswith("..") or os.path.isabs(sim):
-                        return f"Escaping symlink in archive: {member.name}"
-                    continue
-                # Reject hardlinks, devices, FIFOs, etc.
-                return f"Disallowed tar member type ({member.type!r}) for {member.name}"
-    except (tarfile.TarError, OSError) as exc:
-        return f"Tar extraction error: {exc}"
-    return None
+        for relpath, (mode, expected_sha) in items:
+            hdr_raw = proc.stdout.readline()
+            if not hdr_raw:
+                err_code, err_detail = "SNAPSHOT_MANIFEST_MISMATCH", f"Unexpected EOF from git cat-file for `{relpath}`."
+                break
+            hdr_parts = hdr_raw.decode("ascii", errors="replace").strip().split()
+            if len(hdr_parts) != 3 or hdr_parts[0] != expected_sha or hdr_parts[1] != "blob":
+                err_code, err_detail = "SNAPSHOT_MANIFEST_MISMATCH", f"Unexpected git object header for `{relpath}`."
+                break
+            try:
+                size = int(hdr_parts[2])
+            except ValueError:
+                err_code, err_detail = "SNAPSHOT_MANIFEST_MISMATCH", f"Invalid git object size for `{relpath}`."
+                break
+            data = _read_exact(proc.stdout, size)
+            lf = _read_exact(proc.stdout, 1)
+            if data is None or lf != b"\n":
+                err_code, err_detail = "SNAPSHOT_MANIFEST_MISMATCH", f"Truncated git object stream for `{relpath}`."
+                break
+            if git_blob_sha1_bytes(data) != expected_sha:
+                err_code, err_detail = "SNAPSHOT_MANIFEST_MISMATCH", f"Object SHA mismatch for `{relpath}`."
+                break
+
+            dest = snap_resolved / relpath
+            # Create parent dirs with 0700
+            cur = snap_resolved
+            for part in Path(relpath).parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    err_code, err_detail = "LIVE_SCRIPT_SYMLINK_FORBIDDEN", f"Parent path `{cur}` is a symlink."
+                    break
+                if not cur.exists():
+                    cur.mkdir(mode=0o700)
+                os.chmod(cur, 0o700)
+            if err_code:
+                break
+
+            if mode == "120000":
+                link_target = data.decode("utf-8", errors="surrogateescape")
+                if not _symlink_target_safe(relpath, link_target, snap_resolved):
+                    err_code = "LIVE_SCRIPT_SYMLINK_FORBIDDEN"
+                    err_detail = f"Tracked symlink `{relpath}` escapes snapshot root."
+                    break
+                os.symlink(link_target, dest)
+                symlink_entries.append((relpath, link_target))
+            else:
+                dest.write_bytes(data)
+                os.chmod(dest, 0o500 if mode == "100755" else 0o400)
+    except OSError as exc:
+        err_code, err_detail = "SNAPSHOT_MANIFEST_MISMATCH", f"Snapshot write error: {exc}"
+    finally:
+        if err_code is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        feeder.join(timeout=5)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        stderr_bytes = proc.stderr.read()
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+        rc = proc.wait()
+        if err_code is None and rc != 0:
+            err_code = "SNAPSHOT_MANIFEST_MISMATCH"
+            err_detail = f"git cat-file --batch failed (rc={rc}): {stderr_bytes.decode('utf-8', errors='ignore').strip()}"
+
+    if err_code is None:
+        # Post-pass: verify even chained symlinks resolve strictly within snapshot root
+        for relpath, link_target in symlink_entries:
+            if not _symlink_target_safe(relpath, link_target, snap_resolved):
+                return "LIVE_SCRIPT_SYMLINK_FORBIDDEN", f"Chained symlink `{relpath}` escapes snapshot root."
+
+    return err_code, err_detail
 
 
 def _safe_rmtree(path: Path) -> None:
@@ -1871,9 +1984,9 @@ def _execute_live_script(
             temp_dir = Path(tempfile.mkdtemp(prefix="devflow-live-"))
             os.chmod(temp_dir, 0o700)
             snapshot = temp_dir
-            ext_err = _extract_git_archive_to_snapshot(repo, head_sha, snapshot)
-            if ext_err:
-                blockers.append({"code": "SNAPSHOT_MANIFEST_MISMATCH", "detail": ext_err})
+            mat_code, mat_detail = _materialize_snapshot_from_git(repo, manifest, snapshot)
+            if mat_code:
+                blockers.append({"code": mat_code, "detail": mat_detail or "Snapshot materialization failed."})
                 return receipt
 
         # 4) Pre-exec full-tree manifest & blob SHA-1 check

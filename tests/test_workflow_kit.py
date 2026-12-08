@@ -1176,10 +1176,17 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertEqual(p_ro.returncode, 1, p_ro.stdout)
             self.assertIn("SNAPSHOT_WRITABLE_BY_PROBE", {b["code"] for b in json.loads(p_ro.stdout)["blockers"]})
 
-            # 11) .gitattributes export-ignore omitting tracked file -> SNAPSHOT_MANIFEST_MISMATCH
-            (repo / ".gitattributes").write_text("app.py export-ignore\n", encoding="utf-8")
-            run(["git", "add", ".gitattributes"], repo)
-            run(["git", "commit", "-q", "-m", "add export-ignore"], repo)
+            # 11) .gitattributes export-ignore + eol=crlf + safe in-repo symlink MUST PASS cleanly via git cat-file --batch
+            (repo / ".gitattributes").write_text(
+                "ignored_dir/ export-ignore\n*.bat text eol=crlf\n",
+                encoding="utf-8",
+            )
+            (repo / "ignored_dir").mkdir()
+            (repo / "ignored_dir" / "note.txt").write_text("kept from git object db\n", encoding="utf-8")
+            (repo / "run.bat").write_bytes(b"@echo off\necho hi\n")
+            os.symlink("app.py", repo / "link_app.py")
+            run(["git", "add", ".gitattributes", "ignored_dir/note.txt", "run.bat", "link_app.py"], repo)
+            run(["git", "commit", "-q", "-m", "add export-ignore crlf and safe symlink"], repo)
             head_ei = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
             env_ei = env_ok.copy()
             env_ei["PROBE_REV"] = head_ei
@@ -1190,8 +1197,27 @@ class TestWorkflowKitTierA(unittest.TestCase):
                 "--sprint", str(sprint_file), "--live-profile", str(profile_path),
                 "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=2", "--json",
             ], env=env_ei)
-            self.assertEqual(p_ei.returncode, 1, p_ei.stdout)
-            self.assertIn("SNAPSHOT_MANIFEST_MISMATCH", {b["code"] for b in json.loads(p_ei.stdout)["blockers"]})
+            self.assertEqual(p_ei.returncode, 0, p_ei.stdout)
+            d_ei = json.loads(p_ei.stdout)
+            self.assertTrue(d_ei["formal_release_bound"])
+            self.assertEqual(d_ei["verdict_cap"], "Complete")
+
+            # 12) Escaping tracked symlink (120000 -> ../outside) MUST fail closed with LIVE_SCRIPT_SYMLINK_FORBIDDEN
+            os.symlink("../outside_secret", repo / "escape_link")
+            run(["git", "add", "escape_link"], repo)
+            run(["git", "commit", "-q", "-m", "add escaping symlink"], repo)
+            head_esc = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+            env_esc = env_ok.copy()
+            env_esc["PROBE_REV"] = head_esc
+            p_esc = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(repo), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_esc, "--expected-ledger-head", ledger_sha,
+                "--sprint", str(sprint_file), "--live-profile", str(profile_path),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=2", "--json",
+            ], env=env_esc)
+            self.assertEqual(p_esc.returncode, 1, p_esc.stdout)
+            self.assertIn("LIVE_SCRIPT_SYMLINK_FORBIDDEN", {b["code"] for b in json.loads(p_esc.stdout)["blockers"]})
 
     def test_14_v32_secret_scanner_env_hygiene_and_timeout_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
