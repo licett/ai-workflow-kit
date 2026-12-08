@@ -2821,6 +2821,138 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertEqual(d_ok["rerun"]["executed_count"], 52)
             self.assertTrue(live_marker.exists())
 
+    def test_23_v32_round7_5_surgical_fixes_regression(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("devflow_check_r7", str(DEVFLOW_CHECK))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1) Empty Node TAP suite (`ok 1 - empty` + `# tests 0` / `# pass 0`) -> executed=0, non_skipped=0
+        r_empty_node_tap = mod.parse_test_output("TAP version 13\nok 1 - empty\n# tests 0\n# pass 0\n# fail 0\n")
+        self.assertEqual(r_empty_node_tap["executed_count"], 0)
+        self.assertEqual(r_empty_node_tap["non_skipped_executed"], 0)
+        self.assertEqual(r_empty_node_tap["failed_count"], 0)
+
+        # 5) Jest suite-load failure with `Tests: 0 total` -> failed=1, non_skipped=0 (NOT fabricated 1!)
+        r_jest_load = mod.parse_test_output("Test Suites: 1 failed, 1 total\nTests: 0 total\n")
+        self.assertEqual(r_jest_load["failed_count"], 1)
+        self.assertEqual(r_jest_load["non_skipped_executed"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            init_git_repo(repo)
+
+            live_marker = base / "live_ran_r7"
+            (repo / "scripts").mkdir()
+            probe = repo / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "if [ -n \"${LIVE_MARKER:-}\" ]; then echo ran > \"${LIVE_MARKER}\"; fi\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
+            )
+            os.chmod(probe, 0o755)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-q", "-m", "base"], repo)
+            base_sha = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+
+            (repo / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (repo / "docs").mkdir()
+            sprint_file = repo / "docs" / "sprint1.md"
+            sprint_file.write_text(
+                "# Sprint 1\nSprint type: engineering\n\n"
+                "### Pack: P1 (Tier: T3)\n"
+                "- **WHY**: deploy\n- **WHAT**: docker\n- **WHERE**: `Dockerfile`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-q", "-m", "add sprint + dockerfile"], repo)
+            head_sha = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], repo).stdout.strip()
+
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV", "LIVE_MARKER"],
+            }), encoding="utf-8")
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["LIVE_MARKER"] = str(live_marker)
+
+            # 1b) Empty Node TAP suite in mode_close -> BLOCKED (ZERO_TESTS_EXECUTED), live NOT dispatched
+            p_enode = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                "--sprint", "docs/sprint1.md", "--live-profile", str(profile),
+                "--run-cmd", "printf 'TAP version 13\\nok 1 - empty\\n# tests 0\\n# pass 0\\n# fail 0\\n'",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_enode.returncode, 1, p_enode.stdout)
+            self.assertIn("ZERO_TESTS_EXECUTED", {b["code"] for b in json.loads(p_enode.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # 5b) Jest suite-load failure with `Tests: 0 total` in mode_close -> BLOCKED, live NOT dispatched
+            p_jload = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                "--sprint", "docs/sprint1.md", "--live-profile", str(profile),
+                "--run-cmd", "printf 'Test Suites: 1 failed, 1 total\\nTests: 0 total\\n'",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_jload.returncode, 1, p_jload.stdout)
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", {b["code"] for b in json.loads(p_jload.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # 2) External symlink outside repo pointing to in-repo sprint -> UNPINNED_OR_MODIFIED_SPRINT_DOC
+            ext_link = base / "ext_sprint.md"
+            os.symlink(str(sprint_file), ext_link)
+            p_ext = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                "--sprint", str(ext_link), "--live-profile", str(profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_ext.returncode, 1, p_ext.stdout)
+            self.assertIn("UNPINNED_OR_MODIFIED_SPRINT_DOC", {b["code"] for b in json.loads(p_ext.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # 3) Relative `--sprint sprint1.md` invoked from `<repo>/docs` subdirectory -> PASSES pinning cleanly!
+            p_subdir = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                "--sprint", "sprint1.md", "--live-profile", str(profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], cwd=repo / "docs", env=env_ok)
+            self.assertEqual(p_subdir.returncode, 0, p_subdir.stdout)
+            self.assertTrue(json.loads(p_subdir.stdout)["formal_release_bound"])
+            self.assertTrue(live_marker.exists())
+
+            # 4) mode_diff explicit `--base ""` -> ok=False, INVALID_BASE_REF
+            p_empty_base = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "diff",
+                "--repo", str(repo), "--base", "", "--head", head_sha, "--json",
+            ])
+            self.assertEqual(p_empty_base.returncode, 1, p_empty_base.stdout)
+            d_eb = json.loads(p_empty_base.stdout)
+            self.assertFalse(d_eb["ok"])
+            self.assertIn("INVALID_BASE_REF", {b["code"] for b in d_eb["blockers"]})
+
 
 if __name__ == "__main__":
     unittest.main()

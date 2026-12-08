@@ -878,9 +878,9 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
         target_spec = "WORKTREE" if dirty else "HEAD"
 
     if target_spec.upper() == "WORKTREE":
-        base_ref = args.base or "HEAD"
-        base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}")
-        if args.base and not base_sha:
+        base_ref = args.base if args.base is not None else "HEAD"
+        base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}") if base_ref else None
+        if args.base is not None and not base_sha:
             return {
                 "mode": "diff",
                 "ok": False,
@@ -901,9 +901,9 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
                 "blockers": [{"code": "INVALID_HEAD_REF", "ref": target_spec}],
                 "warnings": [],
             }
-        base_ref = args.base or f"{candidate_sha}~1"
-        base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}")
-        if args.base and not base_sha:
+        base_ref = args.base if args.base is not None else f"{candidate_sha}~1"
+        base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}") if base_ref else None
+        if args.base is not None and not base_sha:
             return {
                 "mode": "diff",
                 "ok": False,
@@ -1095,8 +1095,8 @@ def parse_test_output(output: str) -> dict[str, Any]:
     if jest_suite_failed > 0:
         failed_count += jest_suite_failed
         if executed is None:
-            executed = jest_suite_failed
-            non_skipped_executed = jest_suite_failed
+            executed = 0
+            non_skipped_executed = 0
 
     # 6) Node (`node --test`): track `ℹ` spec-reporter SEPARATELY from `#` TAP-comment summary (including `todo`)
     node_spec_counts = {"tests": 0, "pass": 0, "fail": 0, "skipped": 0, "cancelled": 0, "todo": 0}
@@ -1172,13 +1172,12 @@ def parse_test_output(output: str) -> dict[str, Any]:
             else:
                 tap_fail += 1
         if node_tap_matched:
-            extra_pass = max(0, tap_pass - node_tap_counts["pass"])
-            extra_skip = max(0, tap_skip - (node_tap_counts["skipped"] + node_tap_counts["todo"]))
             extra_fail = max(0, tap_fail - (node_tap_counts["fail"] + node_tap_counts["cancelled"]))
+            if extra_fail > 0:
+                _add(0, 0, 0, extra_fail)
         else:
-            extra_pass, extra_skip, extra_fail = tap_pass, tap_skip, tap_fail
-        if extra_pass or extra_skip or extra_fail:
-            _add(extra_pass + extra_skip + extra_fail, extra_pass + extra_fail, extra_skip, extra_fail)
+            if tap_pass or tap_skip or tap_fail:
+                _add(tap_pass + tap_skip + tap_fail, tap_pass + tap_fail, tap_skip, tap_fail)
 
     # 9) Zero-test hard markers across ecosystems (when no tests actually executed)
     zero_markers = [
@@ -1212,13 +1211,21 @@ def _path_is_within(child: Path, parent: Path) -> bool:
 
 
 def _strip_repo_prefix_parts(repo_root: Path, raw_path: Path) -> list[str] | None:
-    """Return path components relative to `repo_root` without resolving symlinks inside `repo_root`."""
+    """Return path components relative to `repo_root` without resolving symlinks inside `repo_root` or at the leaf."""
     if not raw_path.is_absolute():
         return list(raw_path.parts)
-    # Match direct prefix or OS alias prefix (e.g. /tmp -> /private/tmp on macOS)
-    parts = raw_path.parts
-    for idx in range(1, len(parts) + 1):
+    norm_raw = Path(os.path.normpath(os.path.abspath(str(raw_path))))
+    try:
+        return list(norm_raw.relative_to(repo_root).parts)
+    except ValueError:
+        pass
+    # Handle OS-level ancestor aliases above repo_root (e.g. /tmp -> /private/tmp on macOS)
+    # Strictly < len(parts) so the leaf itself is NEVER resolved, and reject symlinked prefixes.
+    parts = norm_raw.parts
+    for idx in range(1, len(parts)):
         prefix = Path(*parts[:idx])
+        if prefix.is_symlink():
+            continue
         try:
             if prefix.resolve() == repo_root:
                 return list(parts[idx:])
@@ -1238,14 +1245,7 @@ def _collect_symlink_chain_rels(
     """
     pending = _strip_repo_prefix_parts(repo_root, raw_path)
     if pending is None:
-        # Check if raw_path resolves outside repo_root
-        try:
-            r = raw_path.resolve(strict=True)
-            if not _path_is_within(r, repo_root):
-                return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", [], [], None
-            pending = list(r.relative_to(repo_root).parts)
-        except OSError:
-            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", [], [], None
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", [], [], None
 
     cur = repo_root
     symlink_rels: list[str] = []
@@ -2965,7 +2965,10 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         raw_sprint = Path(args.sprint)
         if not raw_sprint.is_absolute():
             cand_sprint = sprint_owner_repo / raw_sprint
-            sprint_path = cand_sprint if (cand_sprint.exists() or cand_sprint.is_symlink()) else raw_sprint
+            if os.path.lexists(str(cand_sprint)):
+                sprint_path = cand_sprint
+            else:
+                sprint_path = Path(os.path.normpath(os.path.abspath(str(raw_sprint))))
         else:
             sprint_path = raw_sprint
         if sprint_owner_head:
