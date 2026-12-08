@@ -946,10 +946,10 @@ def parse_test_output(output: str) -> dict[str, Any]:
         executed = 0
 
     # pytest summary: "12 passed, 1 skipped in 0.4s"
-    m_pytest = re.findall(r"(\d+)\s+passed", output)
+    m_pytest = re.findall(r"\b(\d+)\s+passed\b", output)
     if m_pytest:
         executed = sum(int(x) for x in m_pytest)
-    m_pytest_skip = re.findall(r"(\d+)\s+skipped", output)
+    m_pytest_skip = re.findall(r"\b(\d+)\s+skipped\b", output)
     if m_pytest_skip:
         skipped += sum(int(x) for x in m_pytest_skip)
 

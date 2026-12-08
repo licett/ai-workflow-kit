@@ -1856,6 +1856,16 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertIn("os.killpg(proc.pid, 0)", src_text)
             self.assertIn("time.monotonic()", src_text)
 
+            # Word-boundary guard in parse_test_output: "IPv6 skipped entry" must NOT count as 6 skipped
+            self.assertEqual(
+                mod.parse_test_output("ok IPv6 skipped entry\n33 passed, 0 failed"),
+                {"executed_count": 33, "skipped_count": 0},
+            )
+            self.assertEqual(
+                mod.parse_test_output("12 passed, 2 skipped"),
+                {"executed_count": 12, "skipped_count": 2},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
