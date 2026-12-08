@@ -1865,8 +1865,9 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertEqual(res_ipv6["executed_count"], 33)
             self.assertEqual(res_ipv6["skipped_count"], 0)
             res_skip = mod.parse_test_output("12 passed, 2 skipped")
-            self.assertEqual(res_skip["executed_count"], 12)
+            self.assertEqual(res_skip["executed_count"], 14)
             self.assertEqual(res_skip["skipped_count"], 2)
+            self.assertEqual(res_skip["non_skipped_executed"], 12)
 
     def test_18_v32_round2_12_findings_regression(self) -> None:
         import importlib.util
@@ -2452,6 +2453,201 @@ class TestWorkflowKitTierA(unittest.TestCase):
             b_conf = {b["code"] for b in d_conf["blockers"]}
             self.assertIn("AMBIGUOUS_SPRINT_TYPE_CONFLICT", b_conf)
             self.assertIn("MISSING_LIVE_VERIFICATION", b_conf)
+
+    def test_21_v32_round5_3_findings_regression(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("devflow_check_r5", str(DEVFLOW_CHECK))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Direct parser accounting checks (pytest, cargo, node --test, verbose unittest prose)
+        r_node = mod.parse_test_output("ℹ tests 14\nℹ pass 14\nℹ fail 0\nℹ skipped 0\n")
+        self.assertEqual(r_node["executed_count"], 14)
+        self.assertEqual(r_node["non_skipped_executed"], 14)
+        self.assertEqual(r_node["failed_count"], 0)
+        self.assertEqual(r_node["skipped_count"], 0)
+
+        r_prose = mod.parse_test_output("1 failed login attempt ... ok\nRan 1 test in 0.001s\n\nOK\n")
+        self.assertEqual(r_prose["executed_count"], 1)
+        self.assertEqual(r_prose["non_skipped_executed"], 1)
+        self.assertEqual(r_prose["failed_count"], 0)
+        self.assertEqual(r_prose["skipped_count"], 0)
+
+        r_cargo = mod.parse_test_output("test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out\n")
+        self.assertEqual(r_cargo["executed_count"], 3)
+        self.assertEqual(r_cargo["non_skipped_executed"], 1)
+        self.assertEqual(r_cargo["skipped_count"], 2)
+        self.assertEqual(r_cargo["failed_count"], 0)
+
+        r_pytest_skip = mod.parse_test_output("=== 1 passed, 1 skipped in 0.12s ===\n")
+        self.assertEqual(r_pytest_skip["executed_count"], 2)
+        self.assertEqual(r_pytest_skip["non_skipped_executed"], 1)
+        self.assertEqual(r_pytest_skip["skipped_count"], 1)
+        self.assertEqual(r_pytest_skip["failed_count"], 0)
+
+        r_pytest_err = mod.parse_test_output("=== 1 passed, 1 error in 0.12s ===\n")
+        self.assertEqual(r_pytest_err["failed_count"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            impl = base / "impl"
+            ledger = base / "ledger"
+            impl.mkdir()
+            ledger.mkdir()
+            init_git_repo(impl)
+            init_git_repo(ledger)
+
+            live_marker = base / "live_ran_r5"
+            (impl / "scripts").mkdir()
+            probe = impl / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "if [ -n \"${LIVE_MARKER:-}\" ]; then echo ran > \"${LIVE_MARKER}\"; fi\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
+            )
+            os.chmod(probe, 0o755)
+            (impl / "app.py").write_text("x = 1\n", encoding="utf-8")
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "base"], impl)
+            base_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+
+            (impl / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            run(["git", "add", "Dockerfile"], impl)
+            run(["git", "commit", "-q", "-m", "add dockerfile"], impl)
+            head_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], impl).stdout.strip()
+
+            # Ledger has tracked symlink OUTSIDE docs/ (`plans/current_sprint.md -> ../docs/sprint/s5.md`)
+            (ledger / "docs" / "sprint").mkdir(parents=True)
+            (ledger / "plans").mkdir()
+            sprint_target = ledger / "docs" / "sprint" / "s5.md"
+            sprint_target.write_text(
+                "# Sprint 5\nSprint type: engineering\n\n"
+                "### Pack: P1 (Tier: T3)\n"
+                "- **WHY**: deploy\n- **WHAT**: docker\n- **WHERE**: `Dockerfile`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            (ledger / "docs" / "sprint" / "alt.md").write_text("# Alt\n", encoding="utf-8")
+            sprint_link_rel = "plans/current_sprint.md"
+            os.symlink("../docs/sprint/s5.md", ledger / sprint_link_rel)
+            run(["git", "add", "."], ledger)
+            run(["git", "commit", "-q", "-m", "ledger symlink sprint"], ledger)
+            ledger_sha = run(["git", "rev-parse", "HEAD"], ledger).stdout.strip()
+
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV", "LIVE_MARKER"],
+            }), encoding="utf-8")
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["LIVE_MARKER"] = str(live_marker)
+
+            def run_close(run_cmd_str: str, allow_skip: bool = False) -> subprocess.CompletedProcess[str]:
+                cmd = [
+                    sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                    "--repo", str(impl), "--ledger-repo", str(ledger),
+                    "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                    "--sprint", sprint_link_rel, "--live-profile", str(profile),
+                    "--run-cmd", run_cmd_str, "--json",
+                ]
+                if allow_skip:
+                    cmd.append("--allow-skip")
+                return run(cmd, env=env_ok)
+
+            # 1a) unittest Ran 2 tests / OK (skipped=2) + --allow-skip -> BLOCKED (ZERO_NON_SKIPPED_TESTS_EXECUTED)
+            p_u_skip = run_close("printf 'Ran 2 tests in 0.001s\\n\\nOK (skipped=2)\\n'", allow_skip=True)
+            self.assertEqual(p_u_skip.returncode, 1, p_u_skip.stdout)
+            b_u_skip = {b["code"] for b in json.loads(p_u_skip.stdout)["blockers"]}
+            self.assertIn("ZERO_NON_SKIPPED_TESTS_EXECUTED", b_u_skip)
+            self.assertFalse(live_marker.exists())
+
+            # 1b) unittest FAILED (unexpected successes=1) + exit 0 -> BLOCKED (FAILED_TESTS_IN_OUTPUT)
+            p_u_unexp = run_close("printf 'Ran 1 test in 0.001s\\n\\nFAILED (unexpected successes=1)\\n'")
+            self.assertEqual(p_u_unexp.returncode, 1, p_u_unexp.stdout)
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", {b["code"] for b in json.loads(p_u_unexp.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # 1c) pytest `=== 1 passed, 1 error in 0.12s ===` + exit 0 -> BLOCKED (FAILED_TESTS_IN_OUTPUT)
+            p_py_err = run_close("printf '=== 1 passed, 1 error in 0.12s ===\\n'")
+            self.assertEqual(p_py_err.returncode, 1, p_py_err.stdout)
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", {b["code"] for b in json.loads(p_py_err.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # 2a) Deleting tracked sprint symlink outside docs/ during --run-cmd -> blocked BEFORE live dispatch
+            p_del_link = run_close(f"rm -f {shlex.quote(str(ledger / sprint_link_rel))} && echo DEVFLOW_TESTS_EXECUTED=1")
+            self.assertEqual(p_del_link.returncode, 1, p_del_link.stdout)
+            b_del_link = {b["code"] for b in json.loads(p_del_link.stdout)["blockers"]}
+            self.assertTrue(
+                "DIRTY_LEDGER_WORKTREE" in b_del_link or "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT" in b_del_link,
+                f"Expected symlink deletion blocker, got {b_del_link}",
+            )
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_del_link)
+            self.assertFalse(live_marker.exists())
+            run(["git", "checkout", "--", sprint_link_rel], ledger)
+
+            # 2b) Retargeting tracked sprint symlink outside docs/ during --run-cmd -> blocked BEFORE live dispatch
+            p_ret_link = run_close(
+                f"ln -sfn ../docs/sprint/alt.md {shlex.quote(str(ledger / sprint_link_rel))} && echo DEVFLOW_TESTS_EXECUTED=1"
+            )
+            self.assertEqual(p_ret_link.returncode, 1, p_ret_link.stdout)
+            b_ret_link = {b["code"] for b in json.loads(p_ret_link.stdout)["blockers"]}
+            self.assertTrue(
+                "DIRTY_LEDGER_WORKTREE" in b_ret_link or "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT" in b_ret_link,
+                f"Expected symlink retarget blocker, got {b_ret_link}",
+            )
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_ret_link)
+            self.assertFalse(live_marker.exists())
+            run(["git", "checkout", "--", sprint_link_rel], ledger)
+
+            # 1d) pytest `1 passed, 1 skipped` + --allow-skip -> PASS (non_skipped_executed == 1)
+            p_py_ok = run_close("printf '=== 1 passed, 1 skipped in 0.12s ===\\n'", allow_skip=True)
+            self.assertEqual(p_py_ok.returncode, 0, p_py_ok.stdout)
+            self.assertEqual(json.loads(p_py_ok.stdout)["rerun"]["non_skipped_executed"], 1)
+            live_marker.unlink()
+
+            # 1e) cargo `1 passed; 0 failed; 2 ignored` + --allow-skip -> PASS (executed=3, non_skipped=1, skipped=2)
+            p_cg_ok = run_close("printf 'test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out\\n'", allow_skip=True)
+            self.assertEqual(p_cg_ok.returncode, 0, p_cg_ok.stdout)
+            d_cg = json.loads(p_cg_ok.stdout)["rerun"]
+            self.assertEqual(d_cg["executed_count"], 3)
+            self.assertEqual(d_cg["non_skipped_executed"], 1)
+            self.assertEqual(d_cg["skipped_count"], 2)
+            live_marker.unlink()
+
+            # 1f) verbose unittest with prose `"1 failed login attempt"` -> PASS (failed_count == 0)
+            p_prose_ok = run_close("printf '1 failed login attempt ... ok\\nRan 1 test in 0.001s\\n\\nOK\\n'")
+            self.assertEqual(p_prose_ok.returncode, 0, p_prose_ok.stdout)
+            self.assertEqual(json.loads(p_prose_ok.stdout)["rerun"]["failed_count"], 0)
+            live_marker.unlink()
+
+            # 1g) node --test `ℹ tests 14 / ℹ pass 14` -> PASS
+            p_node_ok = run_close("printf 'ℹ tests 14\\nℹ pass 14\\nℹ fail 0\\nℹ skipped 0\\n'")
+            self.assertEqual(p_node_ok.returncode, 0, p_node_ok.stdout)
+            self.assertEqual(json.loads(p_node_ok.stdout)["rerun"]["executed_count"], 14)
+
+            # 3) mode_diff resolves base_ref with ^{commit} (tree SHA ignored / base_sha is None)
+            tree_sha = run(["git", "rev-parse", "HEAD^{tree}"], impl).stdout.strip()
+            p_diff_tree = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "diff",
+                "--repo", str(impl), "--base", tree_sha, "--head", head_sha, "--json",
+            ])
+            self.assertEqual(p_diff_tree.returncode, 0, p_diff_tree.stdout)
+            self.assertIsNone(json.loads(p_diff_tree.stdout)["base_sha"])
 
 
 if __name__ == "__main__":

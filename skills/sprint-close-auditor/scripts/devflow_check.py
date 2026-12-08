@@ -879,7 +879,7 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
 
     if target_spec.upper() == "WORKTREE":
         base_ref = args.base or "HEAD"
-        base_sha = git_rev_parse(repo, base_ref)
+        base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}")
         diff_cmd = _git_cmd("diff", base_sha) if base_sha else _git_cmd("diff")
         target_type = "WORKTREE"
         candidate_sha = head_sha
@@ -894,7 +894,7 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
                 "warnings": [],
             }
         base_ref = args.base or f"{candidate_sha}~1"
-        base_sha = git_rev_parse(repo, base_ref)
+        base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}")
         diff_cmd = _git_cmd("diff", f"{base_sha}..{candidate_sha}") if base_sha else _git_cmd("show", "--format=", candidate_sha)
         target_type = "COMMIT"
         verdict_cap = "Partial" if dirty else "GO_ELIGIBLE"
@@ -978,50 +978,36 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def parse_test_output(output: str) -> dict[str, Any]:
-    """Parse common Go / Python (pytest/unittest) / JS (vitest/jest) / Rust test runner summaries."""
+    """Parse structured runner terminal summaries (Go / unittest / pytest / Cargo / Jest-Vitest / Node / TAP)."""
     executed: int | None = None
+    non_skipped_executed: int | None = None
     skipped = 0
+    failed_count = 0
 
-    # Explicit machine-readable count for legitimate custom runners
+    def _add(ex: int, ns: int, sk: int, fa: int) -> None:
+        nonlocal executed, non_skipped_executed, skipped, failed_count
+        executed = (executed or 0) + ex
+        non_skipped_executed = (non_skipped_executed or 0) + ns
+        skipped += sk
+        failed_count += fa
+
+    # 1) Explicit machine-readable count for legitimate custom runners
     m_custom = re.findall(r"^\s*DEVFLOW_TESTS_EXECUTED\s*=\s*(\d+)\s*$", output, re.M)
     if m_custom:
-        executed = sum(int(x) for x in m_custom)
+        c_sum = sum(int(x) for x in m_custom)
+        _add(c_sum, c_sum, 0, 0)
 
-    # Zero-test hard markers across ecosystems
-    zero_markers = [
-        re.compile(r"collected 0 items", re.I),
-        re.compile(r"no tests ran", re.I),
-        re.compile(r"\[no test files\]", re.I),
-        re.compile(r"running 0 tests", re.I),
-        re.compile(r"Ran 0 tests in", re.I),
-        re.compile(r"No test files found", re.I),
-    ]
-    if any(p.search(output) for p in zero_markers):
-        executed = 0
-
-    # pytest summary: "12 passed, 1 skipped in 0.4s"
-    m_pytest = re.findall(r"\b(\d+)\s+passed\b", output)
-    if m_pytest:
-        executed = sum(int(x) for x in m_pytest)
-    m_pytest_skip = re.findall(r"\b(\d+)\s+skipped\b", output)
-    if m_pytest_skip:
-        skipped += sum(int(x) for x in m_pytest_skip)
-
-    # unittest: "Ran 14 tests in 0.02s"
-    m_unit = re.findall(r"Ran\s+(\d+)\s+tests?\s+in", output)
-    if m_unit and executed is None:
-        executed = sum(int(x) for x in m_unit)
-
-    # go test -v or package summary: "--- PASS:" / "--- SKIP:" (including indented subtests) / "ok  pkg/..."
+    # 2) Go: `--- PASS:` / `--- SKIP:` / `--- FAIL:` (including indented subtests) + per-package `ok` & `FAIL`
     go_cached = bool(re.search(r"^ok\s+\S+\s+\(cached\)", output, re.M))
     go_nonverbose_fallback = False
     go_pass = len(re.findall(r"^\s*---\s+PASS:", output, re.M))
     go_skip = len(re.findall(r"^\s*---\s+SKIP:", output, re.M))
+    go_fail_tests = len(re.findall(r"^\s*---\s+FAIL:", output, re.M))
+    go_fail_pkgs = len(re.findall(r"^FAIL(?:\t|\s+\S+)", output, re.M))
     go_pkg_ok_re = re.compile(r"^ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))")
     go_event_re = re.compile(r"^\s*---\s+(?:PASS|SKIP|FAIL):")
     go_pkg_reset_re = re.compile(r"^(?:FAIL|\?)\s+\S+")
 
-    # Per-package check independent of `executed is None` (catches mixed-runner & partially non-verbose Go runs)
     go_pkg_ok_count = 0
     saw_go_event_in_block = False
     for raw_line in output.splitlines():
@@ -1035,39 +1021,113 @@ def parse_test_output(output: str) -> dict[str, Any]:
         elif go_pkg_reset_re.match(raw_line):
             saw_go_event_in_block = False
 
-    if go_pass or go_skip:
-        executed = (executed or 0) + go_pass + go_skip
-        skipped += go_skip
-    elif executed is None and go_pkg_ok_count > 0:
-        executed = go_pkg_ok_count
+    if go_pass or go_skip or go_fail_tests or go_fail_pkgs:
+        _add(
+            go_pass + go_skip + go_fail_tests,
+            go_pass + go_fail_tests,
+            go_skip,
+            max(go_fail_tests, go_fail_pkgs),
+        )
+    elif go_pkg_ok_count > 0:
+        _add(go_pkg_ok_count, go_pkg_ok_count, 0, 0)
 
-    # cargo test: "test result: ok. 5 passed; 0 failed; 1 ignored;"
-    for m_rs in re.finditer(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", output):
-        executed = (executed or 0) + int(m_rs.group(1)) + int(m_rs.group(2))
-        skipped += int(m_rs.group(3))
+    # 3) Python unittest: `Ran N tests in Xs` + `OK [(...)]` / `FAILED [(...)]`
+    u_ran_matches = re.findall(r"^Ran\s+(\d+)\s+tests?\s+in\s+", output, re.M)
+    if u_ran_matches:
+        u_ran = sum(int(x) for x in u_ran_matches)
+        u_skip = 0
+        u_fail = 0
+        for ok_m in re.finditer(r"^OK(?:\s*\(([^)]*)\))?\s*$", output, re.M):
+            if ok_m.group(1):
+                u_skip += sum(int(x) for x in re.findall(r"\bskipped\s*=\s*(\d+)\b", ok_m.group(1)))
+        for fl_m in re.finditer(r"^FAILED(?:\s*\(([^)]*)\))?\s*$", output, re.M):
+            parens = fl_m.group(1) or ""
+            u_skip += sum(int(x) for x in re.findall(r"\bskipped\s*=\s*(\d+)\b", parens))
+            line_fails = sum(
+                int(x)
+                for x in re.findall(r"\b(?:failures|errors|unexpected successes)\s*=\s*(\d+)\b", parens)
+            )
+            u_fail += line_fails if line_fails > 0 else 1
+        _add(u_ran, max(0, u_ran - u_skip), u_skip, u_fail)
 
-    # vitest / jest: "Tests  8 passed (8)" or "Tests: 5 passed, 5 total"
-    m_js = re.findall(r"Tests?:?\s+(?:\d+\s+failed,\s*)?(?:\d+\s+skipped,\s*)?(\d+)\s+passed", output)
-    if m_js and executed is None:
-        executed = sum(int(x) for x in m_js)
+    # 4) Cargo (`cargo test`): `test result: ok|FAILED. N passed; M failed; K ignored;`
+    for m_rs in re.finditer(
+        r"^test result:\s*(ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored;",
+        output,
+        re.M,
+    ):
+        status, p_n, f_n, ign_n = m_rs.group(1), int(m_rs.group(2)), int(m_rs.group(3)), int(m_rs.group(4))
+        c_fail = f_n if f_n > 0 else (1 if status == "FAILED" else 0)
+        _add(p_n + f_n + ign_n, p_n + f_n, ign_n, c_fail)
 
-    # Generic SKIP token scan if structured counter missed it
-    if skipped == 0 and re.search(r"(?:^\s*---\s+SKIP:|\bSKIPPED\b|\(\s*skipped=\d+\s*\))", output, re.M):
-        skipped = 1
+    # 5) Jest / Vitest: `Tests: 1 failed, 2 skipped, 3 passed, 6 total` or `Tests  8 passed (8)`
+    for raw_line in output.splitlines():
+        jm = re.match(r"^\s*Tests(?:\s*:|\s{2,})(.+)$", raw_line)
+        if not jm:
+            continue
+        rest = jm.group(1)
+        j_pass = sum(int(x) for x in re.findall(r"\b(\d+)\s+passed\b", rest))
+        j_fail = sum(int(x) for x in re.findall(r"\b(\d+)\s+failed\b", rest))
+        j_skip = sum(int(x) for x in re.findall(r"\b(\d+)\s+(?:skipped|todo|pending)\b", rest))
+        if j_pass or j_fail or j_skip:
+            _add(j_pass + j_fail + j_skip, j_pass + j_fail, j_skip, j_fail)
 
-    # Failure detection across Go / pytest / cargo / vitest / jest / unittest / node --test / TAP
-    go_fail_tests = len(re.findall(r"^\s*---\s+FAIL:", output, re.M))
-    go_fail_pkgs = len(re.findall(r"^FAIL\s+\S+", output, re.M))
-    go_failed = max(go_fail_tests, go_fail_pkgs)
-    word_failed = sum(int(x) for x in re.findall(r"\b([1-9]\d*)\s+failed\b", output))
-    unit_failed = 0
-    for um in re.finditer(r"FAILED\s*\(([^)]+)\)", output):
-        unit_failed += sum(int(x) for x in re.findall(r"(?:failures|errors)=([1-9]\d*)", um.group(1)))
-    node_failed = sum(int(x) for x in re.findall(r"^\s*ℹ\s+fail\s+([1-9]\d*)\s*$", output, re.M))
-    tap_failed = len(re.findall(r"^\s*not ok\b", output, re.M))
-    failed_count = go_failed + word_failed + unit_failed + node_failed + tap_failed
+    # 6) Node (`node --test`): `# tests 14` or `ℹ tests 14`
+    node_counts = {"tests": 0, "pass": 0, "fail": 0, "skipped": 0, "cancelled": 0}
+    node_matched = False
+    for nm in re.finditer(r"^\s*[#ℹ]\s*(tests|pass|fail|skipped|cancelled)\s+(\d+)\s*$", output, re.M):
+        node_counts[nm.group(1)] += int(nm.group(2))
+        node_matched = True
+    if node_matched:
+        n_exec = max(
+            node_counts["tests"],
+            node_counts["pass"] + node_counts["fail"] + node_counts["skipped"] + node_counts["cancelled"],
+        )
+        n_non_skip = node_counts["pass"] + node_counts["fail"] + node_counts["cancelled"]
+        _add(n_exec, n_non_skip, node_counts["skipped"], node_counts["fail"] + node_counts["cancelled"])
 
-    non_skipped_executed = max(0, executed - skipped) if executed is not None else None
+    # 7) pytest terminal summary lines (NEVER `test result:`, NEVER Jest `Tests:`, NEVER arbitrary prose)
+    pytest_status_tok = r"(?:passed|failed|skipped|errors?|xfailed|xpassed)"
+    pytest_framed_re = re.compile(rf"^\s*=+.*\b\d+\s+{pytest_status_tok}\b.*=+\s*$")
+    pytest_timed_re = re.compile(rf"\b\d+\s+{pytest_status_tok}\b.*\bin\s+\d+(?:\.\d+)?s\b")
+    pytest_pure_re = re.compile(rf"^\s*\d+\s+{pytest_status_tok}(?:\s*,\s*\d+\s+{pytest_status_tok})*\s*$")
+    for raw_line in output.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith(("test result:", "Tests:", "Tests  ", "#", "ℹ")):
+            continue
+        if not (pytest_framed_re.match(s) or pytest_timed_re.search(s) or pytest_pure_re.match(s)):
+            continue
+        p_pass = sum(int(x) for x in re.findall(r"\b(\d+)\s+passed\b", s))
+        p_fail = sum(int(x) for x in re.findall(r"\b(\d+)\s+failed\b", s))
+        p_err = sum(int(x) for x in re.findall(r"\b(\d+)\s+errors?\b", s))
+        p_skip = sum(int(x) for x in re.findall(r"\b(\d+)\s+skipped\b", s))
+        p_xfail = sum(int(x) for x in re.findall(r"\b(\d+)\s+xfailed\b", s))
+        p_xpass = sum(int(x) for x in re.findall(r"\b(\d+)\s+xpassed\b", s))
+        p_exec = p_pass + p_fail + p_err + p_skip + p_xfail + p_xpass
+        if p_exec > 0:
+            _add(p_exec, p_exec - p_skip, p_skip, p_fail + p_err)
+
+    # 8) TAP (`ok N` / `not ok N`) when Node summary did not already count them
+    if not node_matched:
+        tap_ok_lines = re.findall(r"^\s*ok\s+\d+\b(.*)$", output, re.M)
+        tap_not_ok = len(re.findall(r"^\s*not ok\s+\d+\b", output, re.M))
+        if tap_ok_lines or tap_not_ok:
+            tap_skip = sum(1 for rest in tap_ok_lines if re.search(r"#\s*(?:SKIP|TODO)\b", rest, re.I))
+            tap_pass = len(tap_ok_lines) - tap_skip
+            _add(len(tap_ok_lines) + tap_not_ok, tap_pass + tap_not_ok, tap_skip, tap_not_ok)
+
+    # 9) Zero-test hard markers across ecosystems (when no tests actually executed)
+    zero_markers = [
+        re.compile(r"collected 0 items", re.I),
+        re.compile(r"no tests ran", re.I),
+        re.compile(r"\[no test files\]", re.I),
+        re.compile(r"running 0 tests", re.I),
+        re.compile(r"Ran 0 tests in", re.I),
+        re.compile(r"No test files found", re.I),
+    ]
+    if executed is None and any(p.search(output) for p in zero_markers):
+        executed = 0
+        non_skipped_executed = 0
 
     return {
         "executed_count": executed,
@@ -1087,44 +1147,56 @@ def _path_is_within(child: Path, parent: Path) -> bool:
         return False
 
 
-def _verify_pinned_file(repo_root: Path, rev: str, raw_path: Path) -> tuple[str | None, str | None]:
-    """Verify `raw_path` does not escape `repo_root` and matches tracked blob in `<rev>`.
-    Returns (error_code, relpath). error_code is None on success.
+def _verify_pinned_file_paths(repo_root: Path, rev: str, raw_path: Path) -> tuple[str | None, list[str]]:
+    """Verify `raw_path` (and its symlink entry if symlinked) does not escape `repo_root` and matches `<rev>`.
+    Returns `(error_code, relpaths)` including BOTH `link_rel` and `resolved_rel` when symlinked.
     """
+    rels: list[str] = []
     try:
         resolved = raw_path.resolve(strict=True)
     except OSError:
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", None
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", []
 
     if not _path_is_within(resolved, repo_root):
-        return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", None
+        return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", []
 
     if not resolved.is_file():
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", None
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", []
 
     # Check symlink itself if raw_path is a symlink inside repo_root
     if raw_path.is_symlink():
         try:
             link_parent_resolved = raw_path.parent.resolve(strict=True)
         except OSError:
-            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", None
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", []
         if not _path_is_within(link_parent_resolved, repo_root):
-            return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", None
+            return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", []
         link_rel = (link_parent_resolved / raw_path.name).relative_to(repo_root).as_posix()
+        rels.append(link_rel)
         rc, mode, obj_type, sha, matched = git_ls_tree_entry(repo_root, rev, link_rel)
         if rc != 0 or matched != link_rel or obj_type != "blob" or mode != "120000" or not sha:
-            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", link_rel
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
         link_target_bytes = os.readlink(raw_path).encode("utf-8", errors="surrogateescape")
         if git_blob_sha1_bytes(link_target_bytes) != sha:
-            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", link_rel
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
 
     rel = resolved.relative_to(repo_root).as_posix()
+    if rel not in rels:
+        rels.append(rel)
     rc, mode, obj_type, sha, matched = git_ls_tree_entry(repo_root, rev, rel)
     if rc != 0 or matched != rel or obj_type != "blob" or mode not in ("100644", "100755") or not sha:
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rel
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
     if git_blob_sha1(resolved) != sha:
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rel
-    return None, rel
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
+    return None, rels
+
+
+def _verify_pinned_file(repo_root: Path, rev: str, raw_path: Path) -> tuple[str | None, str | None]:
+    """Verify `raw_path` does not escape `repo_root` and matches tracked blob in `<rev>`.
+    Returns (error_code, relpath). error_code is None on success.
+    """
+    err, rels = _verify_pinned_file_paths(repo_root, rev, raw_path)
+    return err, (rels[-1] if rels else None)
 
 
 _HOOK_INTERPRETERS = frozenset(
@@ -1441,6 +1513,7 @@ def check_active_governance(
     blockers: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
     pinned_sprint_rel: str | None = None,
+    pinned_sprint_rels: list[str] | None = None,
 ) -> dict[str, Any]:
     """A1.3: Active governance scope dirty check + loaded/hook input pinning."""
     gov_root = gov_repo.resolve()
@@ -1465,17 +1538,35 @@ def check_active_governance(
         if cand.exists() or cand.is_symlink():
             pinned_files.append(cand)
 
-    sprint_rel_in_gov: str | None = pinned_sprint_rel
-    if pinned_sprint_rel is not None:
-        pinned_files.append(gov_root / pinned_sprint_rel)
+    sprint_rels_in_gov: list[str] = []
+    for sr in (pinned_sprint_rels or []):
+        if sr and sr not in sprint_rels_in_gov:
+            sprint_rels_in_gov.append(sr)
+    if pinned_sprint_rel and pinned_sprint_rel not in sprint_rels_in_gov:
+        sprint_rels_in_gov.append(pinned_sprint_rel)
+    if sprint_rels_in_gov:
+        for sr in sprint_rels_in_gov:
+            pinned_files.append(gov_root / sr)
     elif sprint_path is not None:
+        if sprint_path.is_symlink():
+            try:
+                lp = sprint_path.parent.resolve(strict=True)
+                if _path_is_within(lp, gov_root):
+                    l_rel = (lp / sprint_path.name).relative_to(gov_root).as_posix()
+                    if l_rel not in sprint_rels_in_gov:
+                        sprint_rels_in_gov.append(l_rel)
+            except OSError:
+                pass
         try:
             s_res = sprint_path.resolve(strict=True)
             if _path_is_within(s_res, gov_root):
-                sprint_rel_in_gov = s_res.relative_to(gov_root).as_posix()
+                r_rel = s_res.relative_to(gov_root).as_posix()
+                if r_rel not in sprint_rels_in_gov:
+                    sprint_rels_in_gov.append(r_rel)
                 pinned_files.append(sprint_path)
         except OSError:
             pass
+    sprint_rels_set = set(sprint_rels_in_gov)
 
     # 2) All files (ignoring empty directories!) under .claude/, .gemini/, .agents/
     for cfg_dir in (".claude", ".gemini", ".agents"):
@@ -1664,7 +1755,7 @@ def check_active_governance(
             return True
         if norm.startswith(("docs/", ".claude/", ".gemini/", ".agents/")):
             return True
-        if sprint_rel_in_gov and norm == sprint_rel_in_gov:
+        if norm in sprint_rels_set:
             return True
         if h_gates_active and norm.startswith(("assessment/", "data/derived/")):
             return True
@@ -1732,7 +1823,7 @@ def check_active_governance(
                 in_active_tracked = (
                     t_rel in always_active_docs
                     or t_rel.startswith((".claude/", ".gemini/", ".agents/"))
-                    or (sprint_rel_in_gov is not None and t_rel == sprint_rel_in_gov)
+                    or (t_rel in sprint_rels_set)
                     or (h_gates_active and t_rel.startswith(("assessment/", "data/derived/")))
                     or any(
                         fnmatch.fnmatch(t_rel, pat) or t_rel.startswith(pat.rstrip("/") + "/")
@@ -1766,7 +1857,8 @@ def check_active_governance(
         "dirty_files": dirty_total,
         "pinned_count": len(pinned_files),
         "h_gates_active": h_gates_active,
-        "sprint_rel_in_gov": sprint_rel_in_gov,
+        "sprint_rel_in_gov": sprint_rels_in_gov[-1] if sprint_rels_in_gov else None,
+        "sprint_rels_in_gov": sprint_rels_in_gov,
     }
 
 
@@ -2715,7 +2807,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
 
     # Resolve relative --sprint against sprint_owner_repo before CWD fallback & pin-verify
     sprint_path: Path | None = None
-    pinned_sprint_rel: str | None = None
+    pinned_sprint_rels: list[str] = []
     sprint_owner_repo = ledger_repo if is_dual_repo else repo
     sprint_owner_head = ledger_head if is_dual_repo else head_sha
     if args.sprint:
@@ -2726,7 +2818,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         else:
             sprint_path = raw_sprint
         if sprint_owner_head:
-            s_err, verified_rel = _verify_pinned_file(sprint_owner_repo, sprint_owner_head, sprint_path)
+            s_err, verified_rels = _verify_pinned_file_paths(sprint_owner_repo, sprint_owner_head, sprint_path)
             if s_err is not None:
                 blockers.append(
                     {
@@ -2735,7 +2827,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                     }
                 )
             else:
-                pinned_sprint_rel = verified_rel
+                pinned_sprint_rels = verified_rels
     elif release_close:
         blockers.append(
             {
@@ -2752,10 +2844,10 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         is_separate_ledger=is_dual_repo,
         blockers=blockers,
         warnings=warnings,
-        pinned_sprint_rel=pinned_sprint_rel,
+        pinned_sprint_rels=pinned_sprint_rels,
     )
-    if pinned_sprint_rel is None:
-        pinned_sprint_rel = gov_info.get("sprint_rel_in_gov")
+    if not pinned_sprint_rels:
+        pinned_sprint_rels = list(gov_info.get("sprint_rels_in_gov") or [])
     if is_dual_repo:
         check_active_governance(
             gov_repo=repo,
@@ -3009,7 +3101,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
             is_separate_ledger=False,
             blockers=post_gov_blockers,
             warnings=post_gov_warnings,
-            pinned_sprint_rel=None if is_dual_repo else pinned_sprint_rel,
+            pinned_sprint_rels=None if is_dual_repo else pinned_sprint_rels,
         )
         if is_dual_repo and ledger_head:
             if git_rev_parse(ledger_repo, "HEAD") != ledger_head and "POST_RUN_LEDGER_HEAD_CHANGED" not in existing_codes:
@@ -3026,7 +3118,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 is_separate_ledger=True,
                 blockers=post_gov_blockers,
                 warnings=post_gov_warnings,
-                pinned_sprint_rel=pinned_sprint_rel,
+                pinned_sprint_rels=pinned_sprint_rels,
             )
         for pb in post_gov_blockers:
             if pb["code"] not in existing_codes:
@@ -3071,7 +3163,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                     effective_executed = None
                     go_release_blocked = True
             effective_non_skipped = (
-                max(0, effective_executed - parsed["skipped_count"]) if effective_executed is not None else None
+                None if effective_executed is None else parsed["non_skipped_executed"]
             )
             rerun_evidence = {
                 "cmd_sha256": cmd_sha256,
