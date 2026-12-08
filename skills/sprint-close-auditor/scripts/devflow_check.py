@@ -1162,12 +1162,12 @@ def parse_test_output(output: str) -> dict[str, Any]:
         tap_skip = 0
         tap_fail = 0
         for rest in tap_ok_lines:
-            if re.search(r"#\s*(?:SKIP|TODO)\b", rest, re.I):
+            if re.search(r"(?:^|[^\\])(?:\\\\)*#\s*(?:SKIP|TODO)\b", rest, re.I):
                 tap_skip += 1
             else:
                 tap_pass += 1
         for rest in tap_not_ok_lines:
-            if re.search(r"#\s*TODO\b", rest, re.I):
+            if re.search(r"(?:^|[^\\])(?:\\\\)*#\s*TODO\b", rest, re.I):
                 tap_skip += 1
             else:
                 tap_fail += 1
@@ -1175,7 +1175,7 @@ def parse_test_output(output: str) -> dict[str, Any]:
             extra_skip = max(0, tap_skip - (node_tap_counts["skipped"] + node_tap_counts["todo"]))
             extra_fail = max(0, tap_fail - (node_tap_counts["fail"] + node_tap_counts["cancelled"]))
             if extra_skip > 0 or extra_fail > 0:
-                _add(extra_skip + extra_fail, extra_fail, extra_skip, extra_fail)
+                _add(extra_skip, 0, extra_skip, extra_fail)
         else:
             if tap_pass or tap_skip or tap_fail:
                 _add(tap_pass + tap_skip + tap_fail, tap_pass + tap_fail, tap_skip, tap_fail)

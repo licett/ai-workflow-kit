@@ -3170,6 +3170,90 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertIn("INVALID_BASE_REF", {b["code"] for b in ce_data["blockers"]})
             self.assertNotIn("DIFF_UNASSESSED", {w["code"] for w in ce_data["warnings"]})
 
+    def test_25_v32_round9_tap_escape_and_extra_fail_regression(self):
+        """Regression tests for Round-9 TAP directive escape handling and extra_fail accounting."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("devflow_check_mod_r9", str(DEVFLOW_CHECK))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+
+        # 1a) Escaped `\# TODO` in Node TAP test description MUST NOT be misclassified as a directive
+        r_esc_todo = mod.parse_test_output(
+            "TAP version 13\n"
+            "ok 1 - parser handles \\# TODO directives\n"
+            "# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n"
+        )
+        self.assertEqual(r_esc_todo["executed_count"], 1)
+        self.assertEqual(r_esc_todo["non_skipped_executed"], 1)
+        self.assertEqual(r_esc_todo["skipped_count"], 0)
+        self.assertEqual(r_esc_todo["failed_count"], 0)
+
+        # 1b) Odd backslashes (`\\\# SKIP`) remain escaped; even backslashes (`\\# SKIP` / `# TODO`) ARE directives
+        r_odd_esc = mod.parse_test_output("ok 1 - literal \\\\\\# SKIP text\n")
+        self.assertEqual(r_odd_esc["executed_count"], 1)
+        self.assertEqual(r_odd_esc["non_skipped_executed"], 1)
+        self.assertEqual(r_odd_esc["skipped_count"], 0)
+
+        r_even_dir = mod.parse_test_output("ok 1 - trailing backslash \\\\# SKIP env\nok 2 - unescaped # TODO later\n")
+        self.assertEqual(r_even_dir["executed_count"], 2)
+        self.assertEqual(r_even_dir["non_skipped_executed"], 0)
+        self.assertEqual(r_even_dir["skipped_count"], 2)
+
+        r_not_ok_esc = mod.parse_test_output("not ok 1 - fails on \\# TODO literal\n")
+        self.assertEqual(r_not_ok_esc["skipped_count"], 0)
+        self.assertEqual(r_not_ok_esc["failed_count"], 1)
+
+        # 2) Node TAP setup failure before any test runs MUST NOT fabricate executed/non_skipped counts
+        r_setup_fail = mod.parse_test_output(
+            "TAP version 13\nnot ok 1 - setup\n# tests 0\n# pass 0\n# fail 0\n"
+        )
+        self.assertEqual(r_setup_fail["executed_count"], 0)
+        self.assertEqual(r_setup_fail["non_skipped_executed"], 0)
+        self.assertEqual(r_setup_fail["skipped_count"], 0)
+        self.assertEqual(r_setup_fail["failed_count"], 1)
+
+        # 1c) End-to-end mode_close PASSES on Node TAP test with escaped `\# TODO` in description,
+        # and BLOCKS on Node TAP setup failure (`not ok 1 - setup` with `# tests 0`)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            init_git_repo(repo)
+            (repo / "app.js").write_text("export const x = 1;\n", encoding="utf-8")
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-q", "-m", "base"], repo)
+            base_sha = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+
+            (repo / "app.js").write_text("export const x = 2;\n", encoding="utf-8")
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-q", "-m", "update"], repo)
+            head_sha = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+
+            p_pass = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                "--run-cmd",
+                "printf 'TAP version 13\\nok 1 - parser handles \\\\# TODO directives\\n# tests 1\\n# pass 1\\n# fail 0\\n# skipped 0\\n# todo 0\\n'",
+                "--json",
+            ])
+            self.assertEqual(p_pass.returncode, 0, p_pass.stdout)
+            d_pass = json.loads(p_pass.stdout)
+            self.assertTrue(d_pass["ok"])
+            self.assertEqual(d_pass["rerun"]["executed_count"], 1)
+            self.assertEqual(d_pass["rerun"]["skipped_count"], 0)
+
+            p_sfail = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                "--run-cmd",
+                "printf 'TAP version 13\\nnot ok 1 - setup\\n# tests 0\\n# pass 0\\n# fail 0\\n'",
+                "--json",
+            ])
+            self.assertEqual(p_sfail.returncode, 1, p_sfail.stdout)
+            codes = {b["code"] for b in json.loads(p_sfail.stdout)["blockers"]}
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", codes)
+
 
 if __name__ == "__main__":
     unittest.main()
