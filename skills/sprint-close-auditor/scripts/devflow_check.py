@@ -880,6 +880,14 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
     if target_spec.upper() == "WORKTREE":
         base_ref = args.base or "HEAD"
         base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}")
+        if args.base and not base_sha:
+            return {
+                "mode": "diff",
+                "ok": False,
+                "verdict_cap": "BLOCK",
+                "blockers": [{"code": "INVALID_BASE_REF", "base": args.base}],
+                "warnings": [],
+            }
         diff_cmd = _git_cmd("diff", base_sha) if base_sha else _git_cmd("diff")
         target_type = "WORKTREE"
         candidate_sha = head_sha
@@ -895,6 +903,14 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
             }
         base_ref = args.base or f"{candidate_sha}~1"
         base_sha = git_rev_parse(repo, f"{base_ref}^{{commit}}")
+        if args.base and not base_sha:
+            return {
+                "mode": "diff",
+                "ok": False,
+                "verdict_cap": "BLOCK",
+                "blockers": [{"code": "INVALID_BASE_REF", "base": args.base}],
+                "warnings": [],
+            }
         diff_cmd = _git_cmd("diff", f"{base_sha}..{candidate_sha}") if base_sha else _git_cmd("show", "--format=", candidate_sha)
         target_type = "COMMIT"
         verdict_cap = "Partial" if dirty else "GO_ELIGIBLE"
@@ -1060,8 +1076,13 @@ def parse_test_output(output: str) -> dict[str, Any]:
         c_fail = f_n if f_n > 0 else (1 if status == "FAILED" else 0)
         _add(p_n + f_n + ign_n, p_n + f_n, ign_n, c_fail)
 
-    # 5) Jest / Vitest: `Tests: 1 failed, 2 skipped, 3 passed, 6 total` or `Tests  8 passed (8)`
+    # 5) Jest / Vitest: `Tests:` / `Tests  ` AND `Test Suites:` / `Test Files` failures
+    jest_suite_failed = 0
     for raw_line in output.splitlines():
+        sm = re.match(r"^\s*Test\s+(?:Suites|Files)(?:\s*:|\s{2,})(.+)$", raw_line)
+        if sm:
+            jest_suite_failed += sum(int(x) for x in re.findall(r"\b(\d+)\s+failed\b", sm.group(1)))
+            continue
         jm = re.match(r"^\s*Tests(?:\s*:|\s{2,})(.+)$", raw_line)
         if not jm:
             continue
@@ -1071,50 +1092,93 @@ def parse_test_output(output: str) -> dict[str, Any]:
         j_skip = sum(int(x) for x in re.findall(r"\b(\d+)\s+(?:skipped|todo|pending)\b", rest))
         if j_pass or j_fail or j_skip:
             _add(j_pass + j_fail + j_skip, j_pass + j_fail, j_skip, j_fail)
+    if jest_suite_failed > 0:
+        failed_count += jest_suite_failed
+        if executed is None:
+            executed = jest_suite_failed
+            non_skipped_executed = jest_suite_failed
 
-    # 6) Node (`node --test`): `# tests 14` or `ℹ tests 14`
-    node_counts = {"tests": 0, "pass": 0, "fail": 0, "skipped": 0, "cancelled": 0}
-    node_matched = False
-    for nm in re.finditer(r"^\s*[#ℹ]\s*(tests|pass|fail|skipped|cancelled)\s+(\d+)\s*$", output, re.M):
-        node_counts[nm.group(1)] += int(nm.group(2))
-        node_matched = True
-    if node_matched:
-        n_exec = max(
-            node_counts["tests"],
-            node_counts["pass"] + node_counts["fail"] + node_counts["skipped"] + node_counts["cancelled"],
-        )
-        n_non_skip = node_counts["pass"] + node_counts["fail"] + node_counts["cancelled"]
-        _add(n_exec, n_non_skip, node_counts["skipped"], node_counts["fail"] + node_counts["cancelled"])
+    # 6) Node (`node --test`): track `ℹ` spec-reporter SEPARATELY from `#` TAP-comment summary (including `todo`)
+    node_spec_counts = {"tests": 0, "pass": 0, "fail": 0, "skipped": 0, "cancelled": 0, "todo": 0}
+    node_spec_matched = False
+    for nm in re.finditer(r"^\s*ℹ\s*(tests|pass|fail|skipped|cancelled|todo)\s+(\d+)\s*$", output, re.M):
+        node_spec_counts[nm.group(1)] += int(nm.group(2))
+        node_spec_matched = True
+    if node_spec_matched:
+        ns_skip = node_spec_counts["skipped"] + node_spec_counts["todo"]
+        ns_fail = node_spec_counts["fail"] + node_spec_counts["cancelled"]
+        ns_exec = max(node_spec_counts["tests"], node_spec_counts["pass"] + ns_fail + ns_skip)
+        _add(ns_exec, node_spec_counts["pass"] + ns_fail, ns_skip, ns_fail)
 
-    # 7) pytest terminal summary lines (NEVER `test result:`, NEVER Jest `Tests:`, NEVER arbitrary prose)
-    pytest_status_tok = r"(?:passed|failed|skipped|errors?|xfailed|xpassed)"
-    pytest_framed_re = re.compile(rf"^\s*=+.*\b\d+\s+{pytest_status_tok}\b.*=+\s*$")
-    pytest_timed_re = re.compile(rf"\b\d+\s+{pytest_status_tok}\b.*\bin\s+\d+(?:\.\d+)?s\b")
-    pytest_pure_re = re.compile(rf"^\s*\d+\s+{pytest_status_tok}(?:\s*,\s*\d+\s+{pytest_status_tok})*\s*$")
+    node_tap_counts = {"tests": 0, "pass": 0, "fail": 0, "skipped": 0, "cancelled": 0, "todo": 0}
+    node_tap_matched = False
+    for nm in re.finditer(r"^\s*#\s*(tests|pass|fail|skipped|cancelled|todo)\s+(\d+)\s*$", output, re.M):
+        node_tap_counts[nm.group(1)] += int(nm.group(2))
+        node_tap_matched = True
+    if node_tap_matched:
+        nt_skip = node_tap_counts["skipped"] + node_tap_counts["todo"]
+        nt_fail = node_tap_counts["fail"] + node_tap_counts["cancelled"]
+        nt_exec = max(node_tap_counts["tests"], node_tap_counts["pass"] + nt_fail + nt_skip)
+        _add(nt_exec, node_tap_counts["pass"] + nt_fail, nt_skip, nt_fail)
+
+    # 7) Strict anchored pytest terminal summary + dedicated shell-suite footer
+    pytest_item = r"\d+\s+(?:passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?|rerun)"
+    pytest_line_re = re.compile(
+        rf"^\s*(?:=+\s*)?({pytest_item}(?:\s*,\s*{pytest_item})*)(?:\s+in\s+\d+(?:\.\d+)?s(?:\s*\([^)]*\))?)?(?:\s*=+)?\s*$",
+        re.I,
+    )
+    shell_footer_re = re.compile(
+        r"^\s*[A-Za-z0-9_./-]+\s+tests:\s*(\d+)\s+passed,\s*(\d+)\s+failed(?:\s*,\s*(\d+)\s+skipped)?\s*$",
+        re.I,
+    )
     for raw_line in output.splitlines():
         s = raw_line.strip()
-        if not s or s.startswith(("test result:", "Tests:", "Tests  ", "#", "ℹ")):
+        if not s:
             continue
-        if not (pytest_framed_re.match(s) or pytest_timed_re.search(s) or pytest_pure_re.match(s)):
+        sfm = shell_footer_re.match(s)
+        if sfm:
+            sp, sf, ss = int(sfm.group(1)), int(sfm.group(2)), int(sfm.group(3) or 0)
+            _add(sp + sf + ss, sp + sf, ss, sf)
             continue
-        p_pass = sum(int(x) for x in re.findall(r"\b(\d+)\s+passed\b", s))
-        p_fail = sum(int(x) for x in re.findall(r"\b(\d+)\s+failed\b", s))
-        p_err = sum(int(x) for x in re.findall(r"\b(\d+)\s+errors?\b", s))
-        p_skip = sum(int(x) for x in re.findall(r"\b(\d+)\s+skipped\b", s))
-        p_xfail = sum(int(x) for x in re.findall(r"\b(\d+)\s+xfailed\b", s))
-        p_xpass = sum(int(x) for x in re.findall(r"\b(\d+)\s+xpassed\b", s))
+        pm = pytest_line_re.match(s)
+        if not pm:
+            continue
+        items_str = pm.group(1)
+        p_pass = sum(int(x) for x in re.findall(r"\b(\d+)\s+passed\b", items_str, re.I))
+        p_fail = sum(int(x) for x in re.findall(r"\b(\d+)\s+failed\b", items_str, re.I))
+        p_err = sum(int(x) for x in re.findall(r"\b(\d+)\s+errors?\b", items_str, re.I))
+        p_skip = sum(int(x) for x in re.findall(r"\b(\d+)\s+skipped\b", items_str, re.I))
+        p_xfail = sum(int(x) for x in re.findall(r"\b(\d+)\s+xfailed\b", items_str, re.I))
+        p_xpass = sum(int(x) for x in re.findall(r"\b(\d+)\s+xpassed\b", items_str, re.I))
         p_exec = p_pass + p_fail + p_err + p_skip + p_xfail + p_xpass
         if p_exec > 0:
             _add(p_exec, p_exec - p_skip, p_skip, p_fail + p_err)
 
-    # 8) TAP (`ok N` / `not ok N`) when Node summary did not already count them
-    if not node_matched:
-        tap_ok_lines = re.findall(r"^\s*ok\s+\d+\b(.*)$", output, re.M)
-        tap_not_ok = len(re.findall(r"^\s*not ok\s+\d+\b", output, re.M))
-        if tap_ok_lines or tap_not_ok:
-            tap_skip = sum(1 for rest in tap_ok_lines if re.search(r"#\s*(?:SKIP|TODO)\b", rest, re.I))
-            tap_pass = len(tap_ok_lines) - tap_skip
-            _add(len(tap_ok_lines) + tap_not_ok, tap_pass + tap_not_ok, tap_skip, tap_not_ok)
+    # 8) TAP (`ok N` / `not ok N`) — independent of Node `ℹ` spec-reporter; only deduct overlapping `#` Node TAP counts
+    tap_ok_lines = re.findall(r"^\s*ok\s+\d+\b(.*)$", output, re.M)
+    tap_not_ok_lines = re.findall(r"^\s*not ok\s+\d+\b(.*)$", output, re.M)
+    if tap_ok_lines or tap_not_ok_lines:
+        tap_pass = 0
+        tap_skip = 0
+        tap_fail = 0
+        for rest in tap_ok_lines:
+            if re.search(r"#\s*(?:SKIP|TODO)\b", rest, re.I):
+                tap_skip += 1
+            else:
+                tap_pass += 1
+        for rest in tap_not_ok_lines:
+            if re.search(r"#\s*TODO\b", rest, re.I):
+                tap_skip += 1
+            else:
+                tap_fail += 1
+        if node_tap_matched:
+            extra_pass = max(0, tap_pass - node_tap_counts["pass"])
+            extra_skip = max(0, tap_skip - (node_tap_counts["skipped"] + node_tap_counts["todo"]))
+            extra_fail = max(0, tap_fail - (node_tap_counts["fail"] + node_tap_counts["cancelled"]))
+        else:
+            extra_pass, extra_skip, extra_fail = tap_pass, tap_skip, tap_fail
+        if extra_pass or extra_skip or extra_fail:
+            _add(extra_pass + extra_skip + extra_fail, extra_pass + extra_fail, extra_skip, extra_fail)
 
     # 9) Zero-test hard markers across ecosystems (when no tests actually executed)
     zero_markers = [
@@ -1147,55 +1211,140 @@ def _path_is_within(child: Path, parent: Path) -> bool:
         return False
 
 
-def _verify_pinned_file_paths(repo_root: Path, rev: str, raw_path: Path) -> tuple[str | None, list[str]]:
-    """Verify `raw_path` (and its symlink entry if symlinked) does not escape `repo_root` and matches `<rev>`.
-    Returns `(error_code, relpaths)` including BOTH `link_rel` and `resolved_rel` when symlinked.
-    """
-    rels: list[str] = []
-    try:
-        resolved = raw_path.resolve(strict=True)
-    except OSError:
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", []
-
-    if not _path_is_within(resolved, repo_root):
-        return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", []
-
-    if not resolved.is_file():
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", []
-
-    # Check symlink itself if raw_path is a symlink inside repo_root
-    if raw_path.is_symlink():
+def _strip_repo_prefix_parts(repo_root: Path, raw_path: Path) -> list[str] | None:
+    """Return path components relative to `repo_root` without resolving symlinks inside `repo_root`."""
+    if not raw_path.is_absolute():
+        return list(raw_path.parts)
+    # Match direct prefix or OS alias prefix (e.g. /tmp -> /private/tmp on macOS)
+    parts = raw_path.parts
+    for idx in range(1, len(parts) + 1):
+        prefix = Path(*parts[:idx])
         try:
-            link_parent_resolved = raw_path.parent.resolve(strict=True)
+            if prefix.resolve() == repo_root:
+                return list(parts[idx:])
         except OSError:
-            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", []
-        if not _path_is_within(link_parent_resolved, repo_root):
-            return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", []
-        link_rel = (link_parent_resolved / raw_path.name).relative_to(repo_root).as_posix()
-        rels.append(link_rel)
+            continue
+    return None
+
+
+def _collect_symlink_chain_rels(
+    repo_root: Path,
+    raw_path: Path,
+    allow_dir_target: bool = False,
+) -> tuple[str | None, list[str], list[str], Path | None]:
+    """Walk EVERY path component and symlink hop from `repo_root` (max 40 hops).
+    Returns `(error_code, symlink_rels, all_rels, final_path)` where `all_rels` lists all
+    intermediate/leaf symlinks plus the final resolved target (deduplicated, repo-relative POSIX).
+    """
+    pending = _strip_repo_prefix_parts(repo_root, raw_path)
+    if pending is None:
+        # Check if raw_path resolves outside repo_root
+        try:
+            r = raw_path.resolve(strict=True)
+            if not _path_is_within(r, repo_root):
+                return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", [], [], None
+            pending = list(r.relative_to(repo_root).parts)
+        except OSError:
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", [], [], None
+
+    cur = repo_root
+    symlink_rels: list[str] = []
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            if not _path_is_within(cur, repo_root):
+                return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", [], [], None
+            continue
+        nxt = cur / part
+        if not nxt.exists() and not nxt.is_symlink():
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", symlink_rels, list(symlink_rels), None
+        if nxt.is_symlink():
+            hops += 1
+            if hops > 40:
+                return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", symlink_rels, list(symlink_rels), None
+            if not _path_is_within(nxt, repo_root):
+                return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", symlink_rels, list(symlink_rels), None
+            link_rel = nxt.relative_to(repo_root).as_posix()
+            if link_rel not in symlink_rels:
+                symlink_rels.append(link_rel)
+            try:
+                target_str = os.readlink(nxt)
+            except OSError:
+                return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", symlink_rels, list(symlink_rels), None
+            if os.path.isabs(target_str):
+                abs_parts = _strip_repo_prefix_parts(repo_root, Path(target_str))
+                if abs_parts is None:
+                    return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", symlink_rels, list(symlink_rels), None
+                cur = repo_root
+                pending = abs_parts + pending
+            else:
+                pending = list(Path(target_str).parts) + pending
+        else:
+            cur = nxt
+
+    if not _path_is_within(cur, repo_root):
+        return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", symlink_rels, list(symlink_rels), None
+    if cur.is_file():
+        final_rel = cur.relative_to(repo_root).as_posix()
+        all_rels = list(symlink_rels)
+        if final_rel not in all_rels:
+            all_rels.append(final_rel)
+        return None, symlink_rels, all_rels, cur
+    if allow_dir_target and cur.is_dir() and symlink_rels:
+        return None, symlink_rels, list(symlink_rels), cur
+    return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", symlink_rels, list(symlink_rels), None
+
+
+def _verify_pinned_file_paths(
+    repo_root: Path,
+    rev: str,
+    raw_path: Path,
+    allow_dir_symlink: bool = False,
+) -> tuple[str | None, list[str]]:
+    """Verify EVERY intermediate/leaf symlink hop AND final target of `raw_path` match `<rev>`.
+    Returns `(error_code, relpaths)` including every symlink hop plus the final target file.
+    """
+    err, symlink_rels, all_rels, final_path = _collect_symlink_chain_rels(
+        repo_root, raw_path, allow_dir_target=allow_dir_symlink
+    )
+    if err is not None or final_path is None:
+        return err or "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", all_rels
+
+    # Verify EVERY intermediate and leaf symlink hop is a tracked 120000 blob with matching readlink target
+    for link_rel in symlink_rels:
+        link_p = repo_root / link_rel
         rc, mode, obj_type, sha, matched = git_ls_tree_entry(repo_root, rev, link_rel)
         if rc != 0 or matched != link_rel or obj_type != "blob" or mode != "120000" or not sha:
-            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
-        link_target_bytes = os.readlink(raw_path).encode("utf-8", errors="surrogateescape")
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", all_rels
+        try:
+            link_target_bytes = os.readlink(link_p).encode("utf-8", errors="surrogateescape")
+        except OSError:
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", all_rels
         if git_blob_sha1_bytes(link_target_bytes) != sha:
-            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", all_rels
 
-    rel = resolved.relative_to(repo_root).as_posix()
-    if rel not in rels:
-        rels.append(rel)
-    rc, mode, obj_type, sha, matched = git_ls_tree_entry(repo_root, rev, rel)
-    if rc != 0 or matched != rel or obj_type != "blob" or mode not in ("100644", "100755") or not sha:
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
-    if git_blob_sha1(resolved) != sha:
-        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", rels
-    return None, rels
+    if final_path.is_file():
+        rel = final_path.relative_to(repo_root).as_posix()
+        rc, mode, obj_type, sha, matched = git_ls_tree_entry(repo_root, rev, rel)
+        if rc != 0 or matched != rel or obj_type != "blob" or mode not in ("100644", "100755") or not sha:
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", all_rels
+        if git_blob_sha1(final_path) != sha:
+            return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", all_rels
+    elif not (allow_dir_symlink and final_path.is_dir() and symlink_rels):
+        return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", all_rels
+
+    return None, all_rels
 
 
 def _verify_pinned_file(repo_root: Path, rev: str, raw_path: Path) -> tuple[str | None, str | None]:
-    """Verify `raw_path` does not escape `repo_root` and matches tracked blob in `<rev>`.
+    """Verify `raw_path` (including directory symlinks in pinned chain) matches tracked blob in `<rev>`.
     Returns (error_code, relpath). error_code is None on success.
     """
-    err, rels = _verify_pinned_file_paths(repo_root, rev, raw_path)
+    err, rels = _verify_pinned_file_paths(repo_root, rev, raw_path, allow_dir_symlink=raw_path.is_symlink())
     return err, (rels[-1] if rels else None)
 
 
@@ -2805,9 +2954,11 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                     }
                 )
 
-    # Resolve relative --sprint against sprint_owner_repo before CWD fallback & pin-verify
+    # Resolve relative --sprint against sprint_owner_repo before CWD fallback & pin-verify full symlink chain
     sprint_path: Path | None = None
     pinned_sprint_rels: list[str] = []
+    pinned_sprint_resolved_rel: str | None = None
+    pinned_sprint_sha256: str | None = None
     sprint_owner_repo = ledger_repo if is_dual_repo else repo
     sprint_owner_head = ledger_head if is_dual_repo else head_sha
     if args.sprint:
@@ -2819,7 +2970,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
             sprint_path = raw_sprint
         if sprint_owner_head:
             s_err, verified_rels = _verify_pinned_file_paths(sprint_owner_repo, sprint_owner_head, sprint_path)
-            if s_err is not None:
+            if s_err is not None or not verified_rels:
                 blockers.append(
                     {
                         "code": "UNPINNED_OR_MODIFIED_SPRINT_DOC",
@@ -2828,6 +2979,18 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 )
             else:
                 pinned_sprint_rels = verified_rels
+                pinned_sprint_resolved_rel = verified_rels[-1]
+                try:
+                    pinned_sprint_sha256 = hashlib.sha256(
+                        (sprint_owner_repo / pinned_sprint_resolved_rel).read_bytes()
+                    ).hexdigest()
+                except OSError:
+                    blockers.append(
+                        {
+                            "code": "UNPINNED_OR_MODIFIED_SPRINT_DOC",
+                            "detail": "Unable to hash verified --sprint document.",
+                        }
+                    )
     elif release_close:
         blockers.append(
             {
@@ -3120,6 +3283,30 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 warnings=post_gov_warnings,
                 pinned_sprint_rels=pinned_sprint_rels,
             )
+        # Re-verify original raw sprint_path symlink chain, resolved target, and SHA-256 digest
+        if sprint_path is not None and sprint_owner_head and pinned_sprint_rels and pinned_sprint_sha256:
+            re_err, re_rels = _verify_pinned_file_paths(sprint_owner_repo, sprint_owner_head, sprint_path)
+            sprint_tampered = (
+                re_err is not None
+                or re_rels != pinned_sprint_rels
+                or (not re_rels)
+                or re_rels[-1] != pinned_sprint_resolved_rel
+            )
+            if not sprint_tampered:
+                try:
+                    cur_sha = hashlib.sha256((sprint_owner_repo / re_rels[-1]).read_bytes()).hexdigest()
+                    if cur_sha != pinned_sprint_sha256:
+                        sprint_tampered = True
+                except OSError:
+                    sprint_tampered = True
+            if sprint_tampered:
+                post_gov_blockers.append(
+                    {
+                        "code": "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT",
+                        "detail": "Sprint document path, symlink chain, or digest mutated during execution.",
+                        "paths": pinned_sprint_rels,
+                    }
+                )
         for pb in post_gov_blockers:
             if pb["code"] not in existing_codes:
                 blockers.append(pb)

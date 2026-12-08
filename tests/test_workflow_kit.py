@@ -2640,14 +2640,186 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertEqual(p_node_ok.returncode, 0, p_node_ok.stdout)
             self.assertEqual(json.loads(p_node_ok.stdout)["rerun"]["executed_count"], 14)
 
-            # 3) mode_diff resolves base_ref with ^{commit} (tree SHA ignored / base_sha is None)
+            # 3) mode_diff explicit --base with tree SHA fails closed with INVALID_BASE_REF
             tree_sha = run(["git", "rev-parse", "HEAD^{tree}"], impl).stdout.strip()
             p_diff_tree = run([
                 sys.executable, str(DEVFLOW_CHECK), "--mode", "diff",
                 "--repo", str(impl), "--base", tree_sha, "--head", head_sha, "--json",
             ])
-            self.assertEqual(p_diff_tree.returncode, 0, p_diff_tree.stdout)
-            self.assertIsNone(json.loads(p_diff_tree.stdout)["base_sha"])
+            self.assertEqual(p_diff_tree.returncode, 1, p_diff_tree.stdout)
+            d_diff_tree = json.loads(p_diff_tree.stdout)
+            self.assertFalse(d_diff_tree["ok"])
+            self.assertIn("INVALID_BASE_REF", {b["code"] for b in d_diff_tree["blockers"]})
+
+    def test_22_v32_round6_final_findings_regression(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("devflow_check_r6", str(DEVFLOW_CHECK))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1) Direct parser checks: Node spec+TAP, Node TAP+extra TAP, Node todo, TAP TODO, Jest/Vitest suites, strict pytest prose, shell footer
+        r_node_perl = mod.parse_test_output("ℹ tests 1\nℹ pass 1\nℹ fail 0\nnot ok 1 - boom\n")
+        self.assertEqual(r_node_perl["failed_count"], 1)
+
+        r_node_tap_extra = mod.parse_test_output("ok 1 - node\n# tests 1\n# pass 1\n# fail 0\nnot ok 2 - boom\n")
+        self.assertEqual(r_node_tap_extra["failed_count"], 1)
+
+        r_node_todo = mod.parse_test_output("ℹ tests 2\nℹ pass 1\nℹ fail 0\nℹ todo 1\n")
+        self.assertEqual(r_node_todo["skipped_count"], 1)
+        self.assertEqual(r_node_todo["non_skipped_executed"], 1)
+
+        r_tap_todo = mod.parse_test_output("ok 1 - good\nnot ok 2 - future # TODO expected\n")
+        self.assertEqual(r_tap_todo["failed_count"], 0)
+        self.assertEqual(r_tap_todo["skipped_count"], 1)
+        self.assertEqual(r_tap_todo["non_skipped_executed"], 1)
+
+        r_jest_suite = mod.parse_test_output("Test Suites: 1 failed, 1 total\nTests: 1 passed, 1 total\n")
+        self.assertEqual(r_jest_suite["failed_count"], 1)
+        self.assertEqual(r_jest_suite["executed_count"], 1)
+
+        r_vitest_file = mod.parse_test_output("Test Files  1 failed (1)\nTests  1 passed (1)\n")
+        self.assertEqual(r_vitest_file["failed_count"], 1)
+        self.assertEqual(r_vitest_file["executed_count"], 1)
+
+        r_empty_prose = mod.parse_test_output("health: 2 passed checks in 0.12s\nRan 0 tests in 0.000s\n\nOK\n")
+        self.assertEqual(r_empty_prose["executed_count"], 0)
+
+        r_fail_prose = mod.parse_test_output("1 failed login attempt in 0.5s\nRan 1 test in 0.001s\n\nOK\n")
+        self.assertEqual(r_fail_prose["failed_count"], 0)
+        self.assertEqual(r_fail_prose["executed_count"], 1)
+
+        r_sh_ok = mod.parse_test_output("live_acceptance tests: 52 passed, 0 failed\n")
+        self.assertEqual(r_sh_ok["executed_count"], 52)
+        self.assertEqual(r_sh_ok["failed_count"], 0)
+        self.assertEqual(r_sh_ok["non_skipped_executed"], 52)
+
+        r_sh_fail = mod.parse_test_output("live_acceptance tests: 51 passed, 1 failed\n")
+        self.assertEqual(r_sh_fail["executed_count"], 52)
+        self.assertEqual(r_sh_fail["failed_count"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            impl = base / "impl"
+            ledger = base / "ledger"
+            impl.mkdir()
+            ledger.mkdir()
+            init_git_repo(impl)
+            init_git_repo(ledger)
+
+            live_marker = base / "live_ran_r6"
+            (impl / "scripts").mkdir()
+            probe = impl / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "if [ -n \"${LIVE_MARKER:-}\" ]; then echo ran > \"${LIVE_MARKER}\"; fi\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
+            )
+            os.chmod(probe, 0o755)
+            (impl / "app.py").write_text("x = 1\n", encoding="utf-8")
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "base"], impl)
+            base_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+
+            (impl / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            run(["git", "add", "Dockerfile"], impl)
+            run(["git", "commit", "-q", "-m", "add dockerfile"], impl)
+            head_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], impl).stdout.strip()
+
+            # Intermediate directory symlink OUTSIDE docs/: `plans/active -> real_dir` and `plans/alt_dir`
+            (ledger / "plans" / "real_dir").mkdir(parents=True)
+            (ledger / "plans" / "alt_dir").mkdir(parents=True)
+            sprint_content = (
+                "# Sprint 6\nSprint type: engineering\n\n"
+                "### Pack: P1 (Tier: T3)\n"
+                "- **WHY**: deploy\n- **WHAT**: docker\n- **WHERE**: `Dockerfile`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n"
+            )
+            (ledger / "plans" / "real_dir" / "sprint.md").write_text(sprint_content, encoding="utf-8")
+            (ledger / "plans" / "alt_dir" / "sprint.md").write_text(sprint_content + "\n# tampered\n", encoding="utf-8")
+            os.symlink("real_dir", ledger / "plans" / "active")
+            sprint_via_dirlink = "plans/active/sprint.md"
+            run(["git", "add", "."], ledger)
+            run(["git", "commit", "-q", "-m", "ledger dir symlink"], ledger)
+            ledger_sha = run(["git", "rev-parse", "HEAD"], ledger).stdout.strip()
+
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV", "LIVE_MARKER"],
+            }), encoding="utf-8")
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["LIVE_MARKER"] = str(live_marker)
+
+            def run_close(run_cmd_str: str) -> subprocess.CompletedProcess[str]:
+                return run([
+                    sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                    "--repo", str(impl), "--ledger-repo", str(ledger),
+                    "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                    "--sprint", sprint_via_dirlink, "--live-profile", str(profile),
+                    "--run-cmd", run_cmd_str, "--json",
+                ], env=env_ok)
+
+            # Combined Node spec + failing Perl TAP (exit 0) -> BLOCKED, live NOT dispatched
+            p_np = run_close("printf 'ℹ tests 1\\nℹ pass 1\\nℹ fail 0\\nnot ok 1 - boom\\n'")
+            self.assertEqual(p_np.returncode, 1, p_np.stdout)
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", {b["code"] for b in json.loads(p_np.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # Jest Test Suites failure (exit 0) -> BLOCKED, live NOT dispatched
+            p_js = run_close("printf 'Test Suites: 1 failed, 1 total\\nTests: 1 passed, 1 total\\n'")
+            self.assertEqual(p_js.returncode, 1, p_js.stdout)
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", {b["code"] for b in json.loads(p_js.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # Empty unittest + prose `"health: 2 passed checks in 0.12s"` -> ZERO_TESTS_EXECUTED, live NOT dispatched
+            p_ep = run_close("printf 'health: 2 passed checks in 0.12s\\nRan 0 tests in 0.000s\\n\\nOK\\n'")
+            self.assertEqual(p_ep.returncode, 1, p_ep.stdout)
+            self.assertIn("ZERO_TESTS_EXECUTED", {b["code"] for b in json.loads(p_ep.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # Shell footer failure -> FAILED_TESTS_IN_OUTPUT, live NOT dispatched
+            p_shf = run_close("printf 'live_acceptance tests: 51 passed, 1 failed\\n'")
+            self.assertEqual(p_shf.returncode, 1, p_shf.stdout)
+            self.assertIn("FAILED_TESTS_IN_OUTPUT", {b["code"] for b in json.loads(p_shf.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists())
+
+            # Intermediate directory symlink `plans/active` retargeted during --run-cmd -> BLOCKED BEFORE live dispatch
+            p_dirlink = run_close(
+                f"ln -sfn alt_dir {shlex.quote(str(ledger / 'plans' / 'active'))} && echo 'live_acceptance tests: 52 passed, 0 failed'"
+            )
+            self.assertEqual(p_dirlink.returncode, 1, p_dirlink.stdout)
+            b_dl = {b["code"] for b in json.loads(p_dirlink.stdout)["blockers"]}
+            self.assertTrue(
+                "DIRTY_LEDGER_WORKTREE" in b_dl or "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT" in b_dl,
+                f"Expected dir-symlink tamper blocker, got {b_dl}",
+            )
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_dl)
+            self.assertFalse(live_marker.exists())
+            run(["git", "checkout", "--", "plans/active"], ledger)
+
+            # Passing shell footer + untouched intermediate directory symlink -> PASS
+            p_ok = run_close("printf 'live_acceptance tests: 52 passed, 0 failed\\n'")
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout)
+            d_ok = json.loads(p_ok.stdout)
+            self.assertTrue(d_ok["formal_release_bound"])
+            self.assertEqual(d_ok["verdict_cap"], "Complete")
+            self.assertEqual(d_ok["rerun"]["executed_count"], 52)
+            self.assertTrue(live_marker.exists())
 
 
 if __name__ == "__main__":
