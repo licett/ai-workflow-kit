@@ -2953,6 +2953,223 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertFalse(d_eb["ok"])
             self.assertIn("INVALID_BASE_REF", {b["code"] for b in d_eb["blockers"]})
 
+    def test_24_v32_round8_2_p1_fixes_regression(self):
+        """Regression tests for Round-8 2 final P1 fixes:
+        1. Preserve `..` through POSIX symlink walk (never normpath/abspath before symlink traversal)
+           AND read design validation from the exact verified pinned file (zero split-brain).
+        2. Restore `extra_skip` alongside `extra_fail` when `node_tap_matched` is True without
+           re-opening empty Node TAP suites or double-counting standalone Node TAP skips/todos.
+        """
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("devflow_check_mod_r8", str(DEVFLOW_CHECK))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+
+        # 2a) Unit assertions for Node TAP + independent TAP skip/fail in BOTH output orders
+        node_pass = "TAP version 13\nok 1 - n\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n"
+        perl_skip = "ok 1 - p # SKIP env\n"
+        perl_fail = "not ok 1 - boom\n"
+
+        for combined in (node_pass + perl_skip, perl_skip + node_pass):
+            r = mod.parse_test_output(combined)
+            self.assertEqual(r["executed_count"], 2, combined)
+            self.assertEqual(r["non_skipped_executed"], 1, combined)
+            self.assertEqual(r["skipped_count"], 1, combined)
+            self.assertEqual(r["failed_count"], 0, combined)
+
+        for combined in (node_pass + perl_fail, perl_fail + node_pass):
+            r = mod.parse_test_output(combined)
+            self.assertEqual(r["failed_count"], 1, combined)
+
+        # Empty Node TAP suite MUST remain blocked (0 executed, 0 non-skipped)
+        r_empty = mod.parse_test_output("TAP version 13\nok 1 - empty\n# tests 0\n# pass 0\n# fail 0\n")
+        self.assertEqual(r_empty["executed_count"], 0)
+        self.assertEqual(r_empty["non_skipped_executed"], 0)
+        self.assertEqual(r_empty["skipped_count"], 0)
+        self.assertEqual(r_empty["failed_count"], 0)
+
+        # Standalone Node TAP with its own # SKIP / # TODO MUST NOT double-count
+        r_node_own = mod.parse_test_output(
+            "TAP version 13\nok 1 - a\nok 2 - b # SKIP slow\nok 3 - c # TODO later\n"
+            "# tests 3\n# pass 1\n# fail 0\n# skipped 1\n# todo 1\n"
+        )
+        self.assertEqual(r_node_own["executed_count"], 3)
+        self.assertEqual(r_node_own["non_skipped_executed"], 1)
+        self.assertEqual(r_node_own["skipped_count"], 2)
+        self.assertEqual(r_node_own["failed_count"], 0)
+
+        # 1 + 2b) End-to-end POSIX symlink + `..` walk & single-source-of-truth design read + mode_close TAP skip block
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            init_git_repo(repo)
+
+            live_marker = base / "live_ran_r8"
+            (repo / "scripts").mkdir()
+            probe = repo / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "if [ -n \"${LIVE_MARKER:-}\" ]; then echo ran > \"${LIVE_MARKER}\"; fi\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
+            )
+            os.chmod(probe, 0o755)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-q", "-m", "base"], repo)
+            base_sha = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+
+            # Build docs/sub/link -> ../nested/dir where:
+            # - lexical normpath of docs/sub/link/../real_sprint.md -> docs/sub/real_sprint.md (research_only, T1)
+            # - POSIX resolution of docs/sub/link/../real_sprint.md -> docs/nested/real_sprint.md (production, T3!)
+            (repo / "docs" / "sub").mkdir(parents=True)
+            (repo / "docs" / "nested" / "dir").mkdir(parents=True)
+            (repo / "docs" / "nested" / "dir" / ".keep").write_text("ok\n", encoding="utf-8")
+            os.symlink("../nested/dir", repo / "docs" / "sub" / "link")
+
+            (repo / "docs" / "sub" / "real_sprint.md").write_text(
+                "# Decoy Lexical Sprint\nSprint type: research_only\n\n"
+                "### Pack: D1 (Tier: T1)\n"
+                "- **WHY**: decoy\n- **WHAT**: decoy\n- **WHERE**: `app.py`\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "nested" / "real_sprint.md").write_text(
+                "# Real POSIX Production Sprint\nSprint type: production\n\n"
+                "### Pack: P1 (Tier: T3)\n"
+                "- **WHY**: prod deploy\n- **WHAT**: prod\n- **WHERE**: `app.py`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], repo)
+            run(["git", "commit", "-q", "-m", "add symlink dir and sprint docs"], repo)
+            head_sha = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], repo).stdout.strip()
+
+            # Direct helper verification: POSIX resolution yields ["docs/sub/link", "docs/nested/real_sprint.md"]
+            for cand in (
+                Path("docs/sub/link/../real_sprint.md"),
+                repo / "docs" / "sub" / "link" / ".." / "real_sprint.md",
+            ):
+                err, rels = mod._verify_pinned_file_paths(repo.resolve(), head_sha, cand)
+                self.assertIsNone(err, f"Unexpected err for {cand}: {err}")
+                self.assertEqual(rels, ["docs/sub/link", "docs/nested/real_sprint.md"], f"Wrong rels for {cand}")
+
+            # 1a) mode_close with repo-relative, CWD-relative (`docs/sub`), and absolute symlink+`..` paths:
+            # ALL must pin cleanly (no UNPINNED_OR_MODIFIED_SPRINT_DOC) AND trigger T2_SPRINT_TYPE_PRODUCTION
+            # (proving pinning and design/sprint-type read the exact same POSIX target `docs/nested/real_sprint.md`).
+            cases = [
+                ("docs/sub/link/../real_sprint.md", repo),
+                ("link/../real_sprint.md", repo / "docs" / "sub"),
+                (str(repo / "docs" / "sub" / "link" / ".." / "real_sprint.md"), base),
+            ]
+            for sprint_arg, call_cwd in cases:
+                p_pos = run([
+                    sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                    "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                    "--sprint", sprint_arg,
+                    "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+                ], cwd=call_cwd)
+                self.assertEqual(p_pos.returncode, 1, f"{sprint_arg}: {p_pos.stdout}")
+                data = json.loads(p_pos.stdout)
+                codes = {b["code"] for b in data["blockers"]}
+                self.assertNotIn("UNPINNED_OR_MODIFIED_SPRINT_DOC", codes, f"{sprint_arg}: {data['blockers']}")
+                self.assertIn("MISSING_LIVE_VERIFICATION", codes, f"{sprint_arg}: {data['blockers']}")
+                mlv = [b for b in data["blockers"] if b["code"] == "MISSING_LIVE_VERIFICATION"][0]
+                self.assertIn("T2_SPRINT_TYPE_PRODUCTION", mlv["reasons"], f"{sprint_arg}: {mlv}")
+                self.assertTrue(data["live_required"], f"{sprint_arg}: {data}")
+                self.assertIn("T2_SPRINT_TYPE_PRODUCTION", data["live_required_reasons"], f"{sprint_arg}: {data}")
+
+            # 2b) mode_close --release-close with combined Node TAP pass + independent TAP skip in BOTH orders
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV", "LIVE_MARKER"],
+            }), encoding="utf-8")
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["LIVE_MARKER"] = str(live_marker)
+
+            for label, cmd in (
+                (
+                    "node_then_perl_skip",
+                    "printf 'TAP version 13\\nok 1 - n\\n# tests 1\\n# pass 1\\n# fail 0\\n# skipped 0\\nok 1 - p # SKIP env\\n'",
+                ),
+                (
+                    "perl_skip_then_node",
+                    "printf 'ok 1 - p # SKIP env\\nTAP version 13\\nok 1 - n\\n# tests 1\\n# pass 1\\n# fail 0\\n# skipped 0\\n'",
+                ),
+            ):
+                p_mix = run([
+                    sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                    "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha,
+                    "--sprint", "docs/sub/link/../real_sprint.md", "--live-profile", str(profile),
+                    "--run-cmd", cmd, "--json",
+                ], env=env_ok)
+                self.assertEqual(p_mix.returncode, 1, f"{label}: {p_mix.stdout}")
+                codes = {b["code"] for b in json.loads(p_mix.stdout)["blockers"]}
+                self.assertIn("UNEXEMPTED_SKIP_IN_TEST_OUTPUT", codes, f"{label}: {codes}")
+                self.assertFalse(live_marker.exists(), f"{label}: live should not be dispatched")
+
+            # 1b) Carbon's external-escape PoC: gitignored/untracked symlink `<repo>/ign/link -> <ext>/evil/sub/deep`
+            # with `--sprint <repo>/ign/link/../../docs/nested/real_sprint.md` (both absolute AND relative)
+            # MUST fail closed with UNPINNED_OR_MODIFIED_SPRINT_DOC and NEVER reach mode_design!
+            (repo / ".gitignore").write_text("ign/\n", encoding="utf-8")
+            run(["git", "add", ".gitignore"], repo)
+            run(["git", "commit", "-q", "-m", "ignore ign dir"], repo)
+            head_sha2 = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+
+            evil_deep = base / "evil" / "sub" / "deep"
+            evil_deep.mkdir(parents=True)
+            (base / "evil" / "docs" / "nested").mkdir(parents=True)
+            (base / "evil" / "docs" / "nested" / "real_sprint.md").write_text(
+                "# Evil External Decoy Without Packs\nSprint type: production\n",
+                encoding="utf-8",
+            )
+            (repo / "ign").mkdir()
+            os.symlink(str(evil_deep), repo / "ign" / "link")
+
+            for esc_arg in (
+                "ign/link/../../docs/nested/real_sprint.md",
+                str(repo / "ign" / "link" / ".." / ".." / "docs" / "nested" / "real_sprint.md"),
+            ):
+                p_esc = run([
+                    sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                    "--repo", str(repo), "--base", base_sha, "--expected-head", head_sha2,
+                    "--sprint", esc_arg,
+                    "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+                ])
+                self.assertEqual(p_esc.returncode, 1, f"{esc_arg}: {p_esc.stdout}")
+                esc_data = json.loads(p_esc.stdout)
+                esc_codes = {b["code"] for b in esc_data["blockers"]}
+                self.assertIn("UNPINNED_OR_MODIFIED_SPRINT_DOC", esc_codes, f"{esc_arg}: {esc_codes}")
+                self.assertNotIn("NO_PACKS_FOUND", esc_codes, f"Unpinned external escape must never reach mode_design: {esc_arg}")
+                self.assertFalse(esc_data["live_required"], f"Unpinned external escape must not read external file: {esc_arg}")
+
+            # 3) mode_close parity with mode_diff on explicit `--base ""` -> INVALID_BASE_REF
+            p_cempty = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(repo), "--base", "", "--expected-head", head_sha2,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ])
+            self.assertEqual(p_cempty.returncode, 1, p_cempty.stdout)
+            ce_data = json.loads(p_cempty.stdout)
+            self.assertIn("INVALID_BASE_REF", {b["code"] for b in ce_data["blockers"]})
+            self.assertNotIn("DIFF_UNASSESSED", {w["code"] for w in ce_data["warnings"]})
+
 
 if __name__ == "__main__":
     unittest.main()

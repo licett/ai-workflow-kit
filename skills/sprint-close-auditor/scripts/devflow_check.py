@@ -1172,9 +1172,10 @@ def parse_test_output(output: str) -> dict[str, Any]:
             else:
                 tap_fail += 1
         if node_tap_matched:
+            extra_skip = max(0, tap_skip - (node_tap_counts["skipped"] + node_tap_counts["todo"]))
             extra_fail = max(0, tap_fail - (node_tap_counts["fail"] + node_tap_counts["cancelled"]))
-            if extra_fail > 0:
-                _add(0, 0, 0, extra_fail)
+            if extra_skip > 0 or extra_fail > 0:
+                _add(extra_skip + extra_fail, extra_fail, extra_skip, extra_fail)
         else:
             if tap_pass or tap_skip or tap_fail:
                 _add(tap_pass + tap_skip + tap_fail, tap_pass + tap_fail, tap_skip, tap_fail)
@@ -1211,18 +1212,18 @@ def _path_is_within(child: Path, parent: Path) -> bool:
 
 
 def _strip_repo_prefix_parts(repo_root: Path, raw_path: Path) -> list[str] | None:
-    """Return path components relative to `repo_root` without resolving symlinks inside `repo_root` or at the leaf."""
+    """Return path components relative to `repo_root` without collapsing `..` or resolving symlinks inside `repo_root`."""
     if not raw_path.is_absolute():
         return list(raw_path.parts)
-    norm_raw = Path(os.path.normpath(os.path.abspath(str(raw_path))))
-    try:
-        return list(norm_raw.relative_to(repo_root).parts)
-    except ValueError:
-        pass
+    parts = raw_path.parts
+    root_parts = repo_root.parts
+    if len(parts) >= len(root_parts) and parts[: len(root_parts)] == root_parts:
+        return list(parts[len(root_parts) :])
     # Handle OS-level ancestor aliases above repo_root (e.g. /tmp -> /private/tmp on macOS)
-    # Strictly < len(parts) so the leaf itself is NEVER resolved, and reject symlinked prefixes.
-    parts = norm_raw.parts
+    # Strictly < len(parts) so the leaf itself is NEVER resolved; reject `..` or symlinks before repo_root.
     for idx in range(1, len(parts)):
+        if ".." in parts[:idx]:
+            break
         prefix = Path(*parts[:idx])
         if prefix.is_symlink():
             continue
@@ -1255,6 +1256,8 @@ def _collect_symlink_chain_rels(
         if part in ("", "."):
             continue
         if part == "..":
+            if not cur.is_dir():
+                return "UNTRACKED_OR_MODIFIED_GOVERNANCE_INPUT", symlink_rels, list(symlink_rels), None
             cur = cur.parent
             if not _path_is_within(cur, repo_root):
                 return "LEDGER_GOVERNANCE_SYMLINK_ESCAPE", [], [], None
@@ -2929,8 +2932,8 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
             )
 
     base_sha = None
-    if args.base:
-        base_sha = git_rev_parse(repo, f"{args.base}^{{commit}}")
+    if args.base is not None:
+        base_sha = git_rev_parse(repo, f"{args.base}^{{commit}}") if args.base else None
         if not base_sha:
             blockers.append({"code": "INVALID_BASE_REF", "base": args.base})
     elif release_close:
@@ -2968,7 +2971,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
             if os.path.lexists(str(cand_sprint)):
                 sprint_path = cand_sprint
             else:
-                sprint_path = Path(os.path.normpath(os.path.abspath(str(raw_sprint))))
+                sprint_path = Path(os.getcwd()) / raw_sprint
         else:
             sprint_path = raw_sprint
         if sprint_owner_head:
@@ -3124,7 +3127,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                         ],
                     }
                 )
-    elif not args.base and head_sha:
+    elif args.base is None and head_sha:
         warnings.append(
             {
                 "code": "DIFF_UNASSESSED",
@@ -3133,10 +3136,16 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     # 4) Design propagation & live-verification trigger predicate (T1-T6) BEFORE child execution
+    # Read strictly from the verified pinned regular file (single source of truth; never an unpinned raw path)
     design_res: dict[str, Any] | None = None
-    if sprint_path is not None:
+    verified_sprint_file: Path | None = (
+        (sprint_owner_repo / pinned_sprint_resolved_rel)
+        if pinned_sprint_resolved_rel
+        else None
+    )
+    if verified_sprint_file is not None:
         design_args = argparse.Namespace(**vars(args))
-        design_args.sprint = str(sprint_path)
+        design_args.sprint = str(verified_sprint_file)
         design_res = mode_design(design_args)
         for b in design_res["blockers"]:
             blockers.append(b)
