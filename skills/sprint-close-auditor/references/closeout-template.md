@@ -6,7 +6,7 @@
 - **`Blocked`**: any open `P0` gap or failing acceptance/runtime check.
 
 ## Two-Stage Airgapped Handoff (`Partial -> Complete`)
-1. **Stage 1 (Airgapped Auditor)**: Runs `devflow_check.py --mode close --release-close ...` without live access; receives `exit 1, verdict_cap=Partial, MISSING_LIVE_VERIFICATION` and signs *"Code/doc/unit verified; pending independent live gate."*
+1. **Stage 1 (Airgapped Auditor)**: Runs `devflow_check.py --mode close --release-close ...` without live access (receiving `exit 1, verdict_cap=Partial, MISSING_LIVE_VERIFICATION`); because `--release-close` suppresses `--run-cmd` when `--live-profile` is absent, also attach a separate candidate-bound unit-test receipt (e.g., `devflow_check.py --mode close` unit run bound to the same `candidate_sha`) before signing *"Code/doc/unit verified; pending independent live gate."*
 2. **Stage 2 (Non-Airgapped Verifier / CI Runner)**: Executes `devflow_check.py --mode close --release-close --repo <impl_repo> [--ledger-repo <ledger_repo> --expected-ledger-head <ledger_sha>] --base <base_sha> --expected-head <candidate_sha> --sprint <sprint.md> --live-profile <verifier_profile.json> --run-cmd "<native_test_cmd>"`. The probe runs from an immutable `<head_sha>` Git object snapshot (`git ls-tree` + `git cat-file --batch`, immune to `.gitattributes`; `--live-ro-snapshot` + `--require-ro-snapshot` when kernel-enforced RO isolation is required) and emits strictly anchored stdout lines:
    - `DEVFLOW_LIVE_TARGET=<target_id>` (exact match with `expected_target`)
    - `DEVFLOW_LIVE_REVISION=<40-char-lowercase-sha>` (exact match with `head_sha`, never injected via env)

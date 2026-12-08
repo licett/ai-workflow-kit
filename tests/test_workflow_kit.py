@@ -1857,14 +1857,286 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertIn("time.monotonic()", src_text)
 
             # Word-boundary guard in parse_test_output: "IPv6 skipped entry" must NOT count as 6 skipped
-            self.assertEqual(
-                mod.parse_test_output("ok IPv6 skipped entry\n33 passed, 0 failed"),
-                {"executed_count": 33, "skipped_count": 0},
+            res_ipv6 = mod.parse_test_output("ok IPv6 skipped entry\n33 passed, 0 failed")
+            self.assertEqual(res_ipv6["executed_count"], 33)
+            self.assertEqual(res_ipv6["skipped_count"], 0)
+            res_skip = mod.parse_test_output("12 passed, 2 skipped")
+            self.assertEqual(res_skip["executed_count"], 12)
+            self.assertEqual(res_skip["skipped_count"], 2)
+
+    def test_18_v32_round2_12_findings_regression(self) -> None:
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("devflow_check_r2", str(DEVFLOW_CHECK))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            impl = base / "impl"
+            ledger = base / "ledger"
+            impl.mkdir()
+            ledger.mkdir()
+            init_git_repo(impl)
+            init_git_repo(ledger)
+
+            live_marker = base / "live_ran_marker"
+            (impl / "scripts").mkdir()
+            probe = impl / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "if [ -n \"${LIVE_MARKER:-}\" ]; then echo ran > \"${LIVE_MARKER}\"; fi\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
             )
-            self.assertEqual(
-                mod.parse_test_output("12 passed, 2 skipped"),
-                {"executed_count": 12, "skipped_count": 2},
+            os.chmod(probe, 0o755)
+            (impl / "deploy").mkdir()
+            (impl / "deploy" / "app.yaml").write_text("kind: Deployment\n", encoding="utf-8")
+            (impl / "test_sig.py").write_text(
+                "def test_secret_fn_signature_SECRET_IN_HUNK_HDR():\n"
+                "    x = 1\n"
+                "    y = 2\n"
+                "    z = 3\n"
+                "    assert x + y == z\n",
+                encoding="utf-8",
             )
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "base"], impl)
+            base_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+
+            # Finding #2 (rename deploy/app.yaml -> notes/old.txt) + Finding #7 (hunk context secret)
+            (impl / "notes").mkdir()
+            run(["git", "mv", "deploy/app.yaml", "notes/old.txt"], impl)
+            (impl / "test_sig.py").write_text(
+                "def test_secret_fn_signature_SECRET_IN_HUNK_HDR():\n"
+                "    x = 1\n"
+                "    y = 2\n"
+                "    z = 3\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "rename deploy manifest + weaken test"], impl)
+            head_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], impl).stdout.strip()
+
+            (ledger / "docs" / "sprint").mkdir(parents=True)
+            sprint_rel = "docs/sprint/sprint2.md"
+            (ledger / sprint_rel).write_text(
+                "# Sprint 2\nSprint type: engineering\n\n"
+                "### Pack: P1 (Tier: T3)\n"
+                "- **WHY**: clean deploy\n- **WHAT**: move manifest\n- **WHERE**: `notes/old.txt`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], ledger)
+            run(["git", "commit", "-q", "-m", "ledger"], ledger)
+            ledger_sha = run(["git", "rev-parse", "HEAD"], ledger).stdout.strip()
+
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV", "LIVE_MARKER"],
+            }), encoding="utf-8")
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["LIVE_MARKER"] = str(live_marker)
+
+            # Finding #12: Standalone mode_design resolves relative --sprint against --ledger-repo
+            p_des = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "design",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--sprint", sprint_rel, "--json",
+            ])
+            self.assertEqual(p_des.returncode, 0, p_des.stdout)
+
+            # Finding #2: Renaming deploy/app.yaml -> notes/old.txt STILL triggers T4_T3_DEPLOY_MANIFEST_DIFF
+            p_ren = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_ren.returncode, 1, p_ren.stdout)
+            d_ren = json.loads(p_ren.stdout)
+            self.assertIn("T4_T3_DEPLOY_MANIFEST_DIFF", d_ren["live_required_reasons"])
+
+            # Finding #1a: Missing --run-cmd MUST block --live-script dispatch (marker NOT created)
+            p_norun = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile), "--json",
+            ], env=env_ok)
+            self.assertEqual(p_norun.returncode, 1, p_norun.stdout)
+            b_norun = {b["code"] for b in json.loads(p_norun.stdout)["blockers"]}
+            self.assertIn("MISSING_INDEPENDENT_RERUN", b_norun)
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_norun)
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run when --run-cmd is missing")
+
+            # Finding #1b: Failing --run-cmd MUST block --live-script dispatch (marker NOT created)
+            p_failrun = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1 && exit 1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_failrun.returncode, 1, p_failrun.stdout)
+            b_failrun = {b["code"] for b in json.loads(p_failrun.stdout)["blockers"]}
+            self.assertIn("TEST_COMMAND_FAILED", b_failrun)
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_failrun)
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run when --run-cmd fails")
+
+            # Finding #5: Formal --release-close rejects cached Go AND non-verbose Go ok lines, passes verbose Go
+            p_go_cached = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "printf 'ok example.com/pkg (cached)\\n'", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_go_cached.returncode, 1, p_go_cached.stdout)
+            self.assertIn("CACHED_GO_TEST_RUN", {b["code"] for b in json.loads(p_go_cached.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run on cached Go test run")
+
+            p_go_nonv = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "printf 'ok example.com/pkg 0.01s\\n'", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_go_nonv.returncode, 1, p_go_nonv.stdout)
+            b_nonv = {b["code"] for b in json.loads(p_go_nonv.stdout)["blockers"]}
+            self.assertTrue(
+                "NONVERBOSE_GO_TEST_RUN" in b_nonv or "EXECUTION_COUNT_UNVERIFIED" in b_nonv,
+                f"Expected non-verbose Go blocker, got {b_nonv}",
+            )
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run on non-verbose Go test run")
+
+            # Finding #11: Surrounding whitespace in --expected-head MUST fail under --release-close
+            p_ws = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", f" {head_sha} ", "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "printf '=== RUN TestX\\n--- PASS: TestX (0.00s)\\nPASS\\nok example.com/pkg 0.01s\\n'", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_ws.returncode, 1, p_ws.stdout)
+            self.assertIn("STALE_OR_MISMATCHED_SHA", {b["code"] for b in json.loads(p_ws.stdout)["blockers"]})
+
+            # Finding #5c + #7: Verbose Go PASSES --release-close AND hunk header strips context after second @@
+            p_go_v = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "printf '=== RUN TestX\\n--- PASS: TestX (0.00s)\\nPASS\\nok example.com/pkg 0.01s\\n'", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_go_v.returncode, 0, p_go_v.stdout)
+            self.assertTrue(live_marker.exists())
+            self.assertNotIn("SECRET_IN_HUNK_HDR", p_go_v.stdout)
+            d_go_v = json.loads(p_go_v.stdout)
+            weak_w = [w for w in d_go_v["warnings"] if w["code"] == "SUSPECT_TEST_WEAKENING"]
+            self.assertEqual(len(weak_w), 1)
+            self.assertTrue(weak_w[0]["items"][0]["hunk"].endswith("@@"), weak_w[0]["items"][0]["hunk"])
+
+            # Finding #3: --require-ro-snapshot rejects writable regular-file bind mount AND os.walk error
+            ro_snap = base / "ro_snap_r2"
+            ro_snap.mkdir()
+            ro_file = ro_snap / "probe.sh"
+            ro_file.write_text("#!/bin/sh\n", encoding="utf-8")
+            st_ro = getattr(os, "ST_RDONLY", 1)
+            fake_ro = type("VFS", (), {"f_flag": st_ro})()
+            fake_rw = type("VFS", (), {"f_flag": 0})()
+            with mock.patch.object(os, "statvfs", side_effect=lambda p: fake_rw if Path(p).resolve() == ro_file.resolve() else fake_ro):
+                self.assertFalse(mod._verify_ro_snapshot_isolation(ro_snap))
+
+            def fake_walk_err(top, followlinks=False, onerror=None):
+                if onerror:
+                    onerror(PermissionError("denied"))
+                return iter([])
+
+            with mock.patch.object(os, "statvfs", return_value=fake_ro):
+                with mock.patch.object(os, "walk", side_effect=fake_walk_err):
+                    self.assertFalse(mod._verify_ro_snapshot_isolation(ro_snap))
+
+            # Finding #4: `set -e; /tmp/evil` inside canonical h-gates-stop.sh MUST fail closed with UNRESOLVABLE_GOVERNANCE_REF
+            bad_hook_repo = base / "bad_set_hook"
+            bad_hook_repo.mkdir()
+            init_git_repo(bad_hook_repo)
+            (bad_hook_repo / ".claude" / "hooks").mkdir(parents=True)
+            (bad_hook_repo / ".claude" / "settings.json").write_text(
+                '{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"bash .claude/hooks/h-gates-stop.sh"}]}]}}\n',
+                encoding="utf-8",
+            )
+            (bad_hook_repo / ".claude" / "hooks" / "h-gates-stop.sh").write_text(
+                '#!/bin/sh\n# managed-by: ai-workflow-kit\nset -e; /tmp/evil\nexec python3 "$(dirname "$0")/h-gates-stop.py"\n',
+                encoding="utf-8",
+            )
+            (bad_hook_repo / ".claude" / "hooks" / "h-gates-stop.py").write_text(
+                "#!/usr/bin/env python3\n# managed-by: ai-workflow-kit\nprint('ok')\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], bad_hook_repo)
+            run(["git", "commit", "-q", "-m", "bad set hook"], bad_hook_repo)
+            bh_sha = run(["git", "rev-parse", "HEAD"], bad_hook_repo).stdout.strip()
+            p_bh = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(bad_hook_repo), "--expected-head", bh_sha,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ])
+            self.assertEqual(p_bh.returncode, 1, p_bh.stdout)
+            b_bh = {b["code"] for b in json.loads(p_bh.stdout)["blockers"]}
+            self.assertIn("UNRESOLVABLE_GOVERNANCE_REF", b_bh)
+            self.assertIn("UNDECLARED_HOOK_GOVERNANCE_INPUTS", b_bh)
+
+            # Finding #6: _safe_rmtree on symlink root pointing to external 0o500 dir MUST leave external dir intact at 0o500
+            ext_500 = base / "ext_500_dir"
+            ext_500.mkdir()
+            (ext_500 / "keep.txt").write_text("safe\n", encoding="utf-8")
+            os.chmod(ext_500, 0o500)
+            root_symlink = base / "root_symlink_snap"
+            os.symlink(str(ext_500), root_symlink)
+            try:
+                mod._safe_rmtree(root_symlink)
+                self.assertFalse(root_symlink.exists() or root_symlink.is_symlink())
+                self.assertTrue(ext_500.is_dir())
+                self.assertEqual(os.stat(ext_500).st_mode & 0o777, 0o500)
+                os.chmod(ext_500, 0o700)
+                self.assertTrue((ext_500 / "keep.txt").is_file())
+            finally:
+                os.chmod(ext_500, 0o700)
+
+            # Finding #8: _check_snapshot_manifest enforces executable bit (100755 vs 100644) & launch OSError -> LIVE_SCRIPT_LAUNCH_FAILED
+            snap_mode = base / "snap_mode_chk"
+            snap_mode.mkdir()
+            f_mode = snap_mode / "script.sh"
+            f_mode.write_bytes(b"#!/bin/sh\n")
+            os.chmod(f_mode, 0o400)  # missing +x for 100755
+            f_sha = mod.git_blob_sha1(f_mode)
+            err_mode = mod._check_snapshot_manifest(snap_mode, {"script.sh": ("100755", f_sha)}, "SNAPSHOT_MANIFEST_MISMATCH")
+            self.assertIsNotNone(err_mode)
+            self.assertEqual(err_mode["code"], "SNAPSHOT_MANIFEST_MISMATCH")
+
+            # Finding #8b + #9 + #10: launch OSError blocker + closeout-template Stage 1 clarification + bounded communicate
+            src_text = DEVFLOW_CHECK.read_text(encoding="utf-8")
+            self.assertIn("LIVE_SCRIPT_LAUNCH_FAILED", src_text)
+            tpl_text = (REPO_ROOT / "skills" / "sprint-close-auditor" / "references" / "closeout-template.md").read_text(encoding="utf-8")
+            self.assertIn("unit-test receipt", tpl_text)
 
 
 if __name__ == "__main__":

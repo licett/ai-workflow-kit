@@ -277,7 +277,7 @@ def git_ls_tree_manifest(repo: Path, rev: str) -> tuple[int, dict[str, tuple[str
 
 
 def git_diff_name_only(repo: Path, base_sha: str, head_sha: str) -> tuple[int, list[str]]:
-    rc, out, _ = run_cmd(["git", "diff", "--name-only", "-z", f"{base_sha}..{head_sha}"], repo)
+    rc, out, _ = run_cmd(["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}..{head_sha}"], repo)
     if rc != 0:
         return rc, []
     return 0, [p for p in out.split("\0") if p]
@@ -629,7 +629,16 @@ def is_empty_or_placeholder(val: str) -> bool:
 
 def mode_design(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
-    sprint_path = Path(args.sprint).resolve() if args.sprint else None
+    ledger_repo = Path(args.ledger_repo).resolve() if getattr(args, "ledger_repo", None) else repo
+    sprint_owner_repo = ledger_repo if ledger_repo != repo else repo
+    sprint_path: Path | None = None
+    if args.sprint:
+        raw_sprint = Path(args.sprint)
+        if not raw_sprint.is_absolute():
+            cand_sprint = sprint_owner_repo / raw_sprint
+            sprint_path = cand_sprint.resolve() if (cand_sprint.exists() or cand_sprint.is_symlink()) else raw_sprint.resolve()
+        else:
+            sprint_path = raw_sprint.resolve()
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
@@ -959,6 +968,8 @@ def parse_test_output(output: str) -> dict[str, Any]:
         executed = sum(int(x) for x in m_unit)
 
     # go test -v or package summary: "--- PASS:" / "--- SKIP:" / "ok  pkg/..."
+    go_cached = bool(re.search(r"^ok\s+\S+\s+\(cached\)", output, re.M))
+    go_nonverbose_fallback = False
     go_pass = len(re.findall(r"^---\s+PASS:", output, re.M))
     go_skip = len(re.findall(r"^---\s+SKIP:", output, re.M))
     if go_pass or go_skip:
@@ -969,6 +980,7 @@ def parse_test_output(output: str) -> dict[str, Any]:
         ok_pkgs = len(re.findall(r"^ok\s+\S+", output, re.M))
         if ok_pkgs > 0:
             executed = ok_pkgs
+            go_nonverbose_fallback = True
 
     # cargo test: "test result: ok. 5 passed; 0 failed; 1 ignored;"
     for m_rs in re.finditer(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", output):
@@ -984,7 +996,12 @@ def parse_test_output(output: str) -> dict[str, Any]:
     if skipped == 0 and re.search(r"(?:^---\s+SKIP:|\bSKIPPED\b|\(\s*skipped=\d+\s*\))", output, re.M):
         skipped = 1
 
-    return {"executed_count": executed, "skipped_count": skipped}
+    return {
+        "executed_count": executed,
+        "skipped_count": skipped,
+        "go_cached": go_cached,
+        "go_nonverbose_fallback": go_nonverbose_fallback,
+    }
 
 
 def _path_is_within(child: Path, parent: Path) -> bool:
@@ -1070,6 +1087,7 @@ def _extract_hook_commands_from_json(obj: Any, inside_hooks: bool = False) -> li
 CANONICAL_H_GATES_PY = frozenset({".claude/hooks/h-gates-stop.py", ".agents/hooks/h-gates-stop.py"})
 CANONICAL_H_GATES_SH = frozenset({".claude/hooks/h-gates-stop.sh", ".agents/hooks/h-gates-stop.sh"})
 SHIPPED_HOOK_MARKER = "# managed-by: ai-workflow-kit"
+_SAFE_SET_LINE_RE = re.compile(r"^set(?:\s+(?:-[eu]+|-[eu]*o\s+pipefail))+$")
 _SAFE_STATIC_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s;|&`><$()]+)$")
 _SAFE_SCRIPT_DIR_ASSIGN_RE = re.compile(
     r'^SCRIPT_DIR=(?:"\$\(cd "\$\(dirname "\$0"\)" && pwd\)"|"\$\(dirname "\$0"\)"|\$\(dirname "\$0"\))$'
@@ -1137,7 +1155,9 @@ def _parse_shell_wrapper_targets(
     repo_str = str(repo_root)
     for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("set "):
+        if not line or line.startswith("#"):
+            continue
+        if _SAFE_SET_LINE_RE.fullmatch(line):
             continue
         if _SAFE_SCRIPT_DIR_ASSIGN_RE.match(line):
             continue
@@ -1746,6 +1766,12 @@ def _check_snapshot_manifest(
         else:
             if not stat.S_ISREG(st.st_mode):
                 return {"code": err_code, "detail": f"Expected regular file for `{rel}`.", "path": rel}
+            if bool(st.st_mode & 0o111) != (expected_mode == "100755"):
+                return {
+                    "code": err_code,
+                    "detail": f"Snapshot executable mode mismatch for `{rel}`.",
+                    "path": rel,
+                }
             actual_sha = git_blob_sha1(entry_path)
             if actual_sha != expected_sha:
                 return {
@@ -1757,7 +1783,7 @@ def _check_snapshot_manifest(
 
 
 def _verify_ro_snapshot_isolation(snapshot: Path) -> bool:
-    """Verify kernel RO mount across snapshot + all subdirs (with protected parent), OR non-owner unwritable tree & parent."""
+    """Verify kernel RO mount across snapshot + all subdirs + regular files (with protected parent), OR non-owner unwritable tree & parent."""
     if not snapshot.is_dir() or snapshot.is_symlink():
         return False
     euid = os.geteuid() if hasattr(os, "geteuid") else -1
@@ -1789,10 +1815,18 @@ def _verify_ro_snapshot_isolation(snapshot: Path) -> bool:
     if not (_is_rdonly_mount(parent) or _is_non_owner_unwritable(parent)):
         return False
 
-    # Branch 1: Verify kernel ST_RDONLY on snapshot root AND every subdirectory (no nested writable mounts)
+    # Branch 1: Verify kernel ST_RDONLY on snapshot root, EVERY subdirectory, AND EVERY non-symlink file entry (catches writable bind mounts)
     if _is_rdonly_mount(snapshot):
+        walk_failed = False
+
+        def _on_walk_err(_exc: OSError) -> None:
+            nonlocal walk_failed
+            walk_failed = True
+
         all_sub_ro = True
-        for dirpath, dirnames, _ in os.walk(snapshot, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(snapshot, followlinks=False, onerror=_on_walk_err):
+            if walk_failed:
+                return False
             dp = Path(dirpath)
             if not _is_rdonly_mount(dp):
                 all_sub_ro = False
@@ -1800,13 +1834,37 @@ def _verify_ro_snapshot_isolation(snapshot: Path) -> bool:
             for dname in list(dirnames):
                 if (dp / dname).is_symlink():
                     dirnames.remove(dname)
+            for fname in filenames:
+                f_full = dp / fname
+                try:
+                    fst = os.lstat(f_full)
+                except OSError:
+                    all_sub_ro = False
+                    break
+                if stat.S_ISLNK(fst.st_mode):
+                    continue
+                if not _is_rdonly_mount(f_full):
+                    all_sub_ro = False
+                    break
+            if not all_sub_ro:
+                break
+        if walk_failed:
+            return False
         if all_sub_ro:
             return True
 
     # Branch 2: Non-owner unwritable UID across root, subdirs, files, and symlinks (without following symlinks in os.access)
     if not _is_non_owner_unwritable(snapshot):
         return False
-    for dirpath, dirnames, filenames in os.walk(snapshot, followlinks=False):
+    walk_failed_uid = False
+
+    def _on_walk_err_uid(_exc: OSError) -> None:
+        nonlocal walk_failed_uid
+        walk_failed_uid = True
+
+    for dirpath, dirnames, filenames in os.walk(snapshot, followlinks=False, onerror=_on_walk_err_uid):
+        if walk_failed_uid:
+            return False
         dp = Path(dirpath)
         for dname in list(dirnames):
             d_full = dp / dname
@@ -1817,6 +1875,8 @@ def _verify_ro_snapshot_isolation(snapshot: Path) -> bool:
         for fname in filenames:
             if not _is_non_owner_unwritable(dp / fname):
                 return False
+    if walk_failed_uid:
+        return False
     return True
 
 
@@ -1964,28 +2024,74 @@ def _materialize_snapshot_from_git(
     return err_code, err_detail
 
 
-def _safe_rmtree(path: Path) -> None:
-    if not path.exists() and not path.is_symlink():
-        return
+def _rmtree_dir_fd(dir_fd: int) -> None:
     open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    for dirpath, dirnames, _ in os.walk(path, followlinks=False):
-        dp = Path(dirpath)
-        for d in list(dirnames):
-            if (dp / d).is_symlink():
-                dirnames.remove(d)
-        fd: int | None = None
+    try:
+        os.fchmod(dir_fd, 0o700)
+    except OSError:
+        pass
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
         try:
-            fd = os.open(dirpath, open_flags)
-            os.fchmod(fd, 0o700)
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            child_fd: int | None = None
+            try:
+                child_fd = os.open(name, open_flags, dir_fd=dir_fd)
+                _rmtree_dir_fd(child_fd)
+            except OSError:
+                pass
+            finally:
+                if child_fd is not None:
+                    try:
+                        os.close(child_fd)
+                    except OSError:
+                        pass
+            try:
+                os.rmdir(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        else:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _safe_rmtree(path: Path) -> None:
+    """Symlink-safe dir_fd recursive teardown: never follows symlinks at root or any intermediate component."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(path)
         except OSError:
             pass
-        finally:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-    shutil.rmtree(path, ignore_errors=True)
+        return
+    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    root_fd: int | None = None
+    try:
+        root_fd = os.open(path, open_flags)
+        _rmtree_dir_fd(root_fd)
+    except OSError:
+        return
+    finally:
+        if root_fd is not None:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
 
 
 def _build_run_cmd_env(extra_pass: list[str]) -> dict[str, str]:
@@ -2231,23 +2337,28 @@ def _execute_live_script(
         # 5) Launch probe with clean minimal env & process-group timeout (35s SIGTERM grace)
         live_env = _build_live_env(env_allowlist)
         timed_out = False
-        proc = subprocess.Popen(
-            [str(snapshot / script_rel), *live_args],
-            cwd=str(snapshot),
-            shell=False,
-            env=live_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                [str(snapshot / script_rel), *live_args],
+                cwd=str(snapshot),
+                shell=False,
+                env=live_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            blockers.append({"code": "LIVE_SCRIPT_LAUNCH_FAILED", "detail": str(exc)})
+            return receipt
+
         try:
             stdout_text, stderr_text = proc.communicate(timeout=live_timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             deadline = time.monotonic() + LIVE_SIGTERM_GRACE_SECONDS
             stdout_text, stderr_text = "", ""
@@ -2256,17 +2367,27 @@ def _execute_live_script(
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
-                stdout_text, stderr_text = proc.communicate()
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
             else:
                 # Even if leader exited early, poll process-group lifetime until empty or deadline
                 while time.monotonic() < deadline:
                     try:
                         os.killpg(proc.pid, 0)
-                    except ProcessLookupError:
-                        break
-                    except PermissionError:
+                    except (ProcessLookupError, PermissionError):
                         break
                     time.sleep(0.05)
                 try:
@@ -2399,9 +2520,9 @@ def _execute_live_script(
 
 
 def _matches_expected_commit(repo_path: Path, raw_expected: str, actual_head: str, exact_40_only: bool) -> bool:
-    val = raw_expected.strip()
     if exact_40_only:
-        return bool(HEX40_RE.fullmatch(val) and val == actual_head)
+        return bool(HEX40_RE.fullmatch(raw_expected) and raw_expected == actual_head)
+    val = raw_expected.strip()
     if HEX40_RE.fullmatch(val):
         return val == actual_head
     if re.fullmatch(r"[0-9a-fA-F]{7,39}", val):
@@ -2410,6 +2531,11 @@ def _matches_expected_commit(repo_path: Path, raw_expected: str, actual_head: st
         return False
     resolved = git_rev_parse(repo_path, val)
     return resolved is not None and resolved == actual_head
+
+
+def _sanitize_hunk_header(hunk: str) -> str:
+    m = re.match(r"^(@@\s+[^@]+@@)", hunk)
+    return m.group(1) if m else "@@"
 
 
 def mode_close(args: argparse.Namespace) -> dict[str, Any]:
@@ -2586,7 +2712,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                     {
                         "code": "NEW_UNEXEMPTED_SKIP",
                         "count": len(d_stats["skip_hits"]),
-                        "items": [{"file": h["file"], "hunk": h["hunk"]} for h in d_stats["skip_hits"][:15]],
+                        "items": [{"file": h["file"], "hunk": _sanitize_hunk_header(h["hunk"])} for h in d_stats["skip_hits"][:15]],
                     }
                 )
             if d_stats["suspect_test_weakening"]:
@@ -2597,7 +2723,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                         "items": [
                             {
                                 "file": h["file"],
-                                "hunk": h["hunk"],
+                                "hunk": _sanitize_hunk_header(h["hunk"]),
                                 "removed_assertions": len(h["removed_assertions"]),
                                 "added_assertions": 0,
                             }
@@ -2727,12 +2853,6 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
 
-    # Freeze preconditions_failed AFTER ALL release/design/trigger/profile/blob checks
-    preconditions_failed = len(blockers) > 0
-
-    # 5) Independent test rerun (`--run-cmd`) with minimal toolchain env, cmd_sha256 only, zero tail
-    rerun_evidence: dict[str, Any] | None = None
-    ran_child = False
     if not args.run_cmd:
         blockers.append(
             {
@@ -2740,63 +2860,100 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 "detail": "Closeout requires --run-cmd '<native_test_cmd>' executed against clean HEAD.",
             }
         )
-    elif preconditions_failed:
-        blockers.append(
-            {
-                "code": "RUN_SKIPPED_PRECONDITION_FAILED",
-                "detail": "Skipped --run-cmd because closeout preconditions failed.",
+
+    # Freeze preconditions_failed AFTER ALL release/design/trigger/profile/blob/rerun-presence checks
+    preconditions_failed = len(blockers) > 0
+
+    # 5) Independent test rerun (`--run-cmd`) with minimal toolchain env, cmd_sha256 only, zero tail
+    rerun_evidence: dict[str, Any] | None = None
+    ran_child = False
+    rerun_passed = False
+    if args.run_cmd:
+        if preconditions_failed:
+            blockers.append(
+                {
+                    "code": "RUN_SKIPPED_PRECONDITION_FAILED",
+                    "detail": "Skipped --run-cmd because closeout preconditions failed.",
+                }
+            )
+        else:
+            ran_child = True
+            cmd_sha256 = hashlib.sha256(args.run_cmd.encode("utf-8")).hexdigest()
+            run_env = _build_run_cmd_env(list(args.run_env_pass or []))
+            rc, out, err = run_cmd(args.run_cmd, repo, shell=True, env=run_env)
+            combined = f"{out}\n{err}".strip()
+            parsed = parse_test_output(combined)
+            effective_executed = parsed["executed_count"]
+            go_release_blocked = False
+            if release_close:
+                if parsed["go_cached"]:
+                    blockers.append(
+                        {
+                            "code": "CACHED_GO_TEST_RUN",
+                            "detail": "Formal --release-close forbids cached Go test runs; pass -count=1.",
+                        }
+                    )
+                    go_release_blocked = True
+                if parsed["go_nonverbose_fallback"]:
+                    blockers.append(
+                        {
+                            "code": "NONVERBOSE_GO_TEST_RUN",
+                            "detail": "Formal --release-close requires verbose Go test output (-v -count=1) with per-test pass/skip events.",
+                        }
+                    )
+                    effective_executed = None
+                    go_release_blocked = True
+            rerun_evidence = {
+                "cmd_sha256": cmd_sha256,
+                "bound_head_sha": head_sha,
+                "exit_code": rc,
+                "executed_count": effective_executed,
+                "skipped_count": parsed["skipped_count"],
             }
-        )
-    else:
-        ran_child = True
-        cmd_sha256 = hashlib.sha256(args.run_cmd.encode("utf-8")).hexdigest()
-        run_env = _build_run_cmd_env(list(args.run_env_pass or []))
-        rc, out, err = run_cmd(args.run_cmd, repo, shell=True, env=run_env)
-        combined = f"{out}\n{err}".strip()
-        parsed = parse_test_output(combined)
-        rerun_evidence = {
-            "cmd_sha256": cmd_sha256,
-            "bound_head_sha": head_sha,
-            "exit_code": rc,
-            "executed_count": parsed["executed_count"],
-            "skipped_count": parsed["skipped_count"],
-        }
-        test_secret_types = scan_runtime_secrets(combined)
-        if test_secret_types:
-            blockers.append({"code": "SECRET_IN_TEST_OUTPUT", "types": test_secret_types})
-        if rc != 0:
-            blockers.append({"code": "TEST_COMMAND_FAILED", "exit_code": rc, "cmd_sha256": cmd_sha256})
-        if parsed["executed_count"] is None:
-            blockers.append(
-                {
-                    "code": "EXECUTION_COUNT_UNVERIFIED",
-                    "detail": "Test command produced no recognized execution count; use a standard runner summary or emit DEVFLOW_TESTS_EXECUTED=<N> (N > 0).",
-                }
-            )
-        elif parsed["executed_count"] == 0:
-            blockers.append(
-                {
-                    "code": "ZERO_TESTS_EXECUTED",
-                    "detail": "Test command exited 0 but executed 0 tests.",
-                }
-            )
-        if parsed["skipped_count"] > 0 and not args.allow_skip:
-            blockers.append(
-                {
-                    "code": "UNEXEMPTED_SKIP_IN_TEST_OUTPUT",
-                    "skipped_count": parsed["skipped_count"],
-                    "detail": "Skipped tests are not counted as PASS unless explicitly exempted via --allow-skip.",
-                }
+            test_secret_types = scan_runtime_secrets(combined)
+            if test_secret_types:
+                blockers.append({"code": "SECRET_IN_TEST_OUTPUT", "types": test_secret_types})
+            if rc != 0:
+                blockers.append({"code": "TEST_COMMAND_FAILED", "exit_code": rc, "cmd_sha256": cmd_sha256})
+            if effective_executed is None:
+                blockers.append(
+                    {
+                        "code": "EXECUTION_COUNT_UNVERIFIED",
+                        "detail": "Test command produced no recognized execution count; use a standard runner summary or emit DEVFLOW_TESTS_EXECUTED=<N> (N > 0).",
+                    }
+                )
+            elif effective_executed == 0:
+                blockers.append(
+                    {
+                        "code": "ZERO_TESTS_EXECUTED",
+                        "detail": "Test command exited 0 but executed 0 tests.",
+                    }
+                )
+            if parsed["skipped_count"] > 0 and not args.allow_skip:
+                blockers.append(
+                    {
+                        "code": "UNEXEMPTED_SKIP_IN_TEST_OUTPUT",
+                        "skipped_count": parsed["skipped_count"],
+                        "detail": "Skipped tests are not counted as PASS unless explicitly exempted via --allow-skip.",
+                    }
+                )
+            rerun_passed = (
+                rc == 0
+                and not test_secret_types
+                and not go_release_blocked
+                and effective_executed is not None
+                and effective_executed > 0
+                and (parsed["skipped_count"] == 0 or bool(args.allow_skip))
             )
 
-    # 6) Direct snapshot-executed `--live-script`
+    # 6) Direct snapshot-executed `--live-script` (ONLY after --run-cmd passed and zero blockers remain)
     live_evidence: dict[str, Any] | None = None
     if has_live_invocation:
-        if preconditions_failed or not head_sha or not effective_live_script:
+        if preconditions_failed or len(blockers) > 0 or not rerun_passed or not head_sha or not effective_live_script:
             blockers.append(
                 {
                     "code": "LIVE_SKIPPED_PRECONDITION_FAILED",
-                    "detail": "Skipped --live-script because closeout preconditions failed.",
+                    "detail": "Skipped --live-script because closeout preconditions or independent rerun failed.",
                 }
             )
         else:
