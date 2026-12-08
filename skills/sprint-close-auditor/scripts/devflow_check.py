@@ -190,21 +190,32 @@ def run_cmd(
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _git_cmd(*git_args: str) -> list[str]:
+    return ["git", "--no-replace-objects", *git_args]
+
+
 def git_rev_parse(repo: Path, ref: str) -> str | None:
-    rc, out, _ = run_cmd(["git", "rev-parse", "--verify", ref], repo)
+    rc, out, _ = run_cmd(_git_cmd("rev-parse", "--verify", ref), repo)
     return out.strip() if rc == 0 else None
 
 
+def git_replace_refs(repo: Path) -> tuple[int, list[str]]:
+    rc, out, _ = run_cmd(_git_cmd("for-each-ref", "--format=%(refname)", "refs/replace/"), repo)
+    if rc != 0:
+        return rc, []
+    return 0, [line.strip() for line in out.splitlines() if line.strip()]
+
+
 def git_status_porcelain(repo: Path) -> list[str]:
-    rc, out, _ = run_cmd(["git", "status", "--porcelain"], repo)
+    rc, out, _ = run_cmd(_git_cmd("status", "--porcelain"), repo)
     if rc != 0:
         return [f"GIT_STATUS_ERROR(rc={rc})"]
     return [line for line in out.splitlines() if line.strip()]
 
 
 def git_status_porcelain_z(repo: Path) -> tuple[int, list[tuple[str, str, str | None]]]:
-    """Run `git status --porcelain -z -uall` and return (rc, [(xy, path, orig_path)])."""
-    rc, out, _ = run_cmd(["git", "status", "--porcelain", "-z", "-uall"], repo)
+    """Run `git --no-replace-objects status --porcelain -z -uall` and return (rc, [(xy, path, orig_path)])."""
+    rc, out, _ = run_cmd(_git_cmd("status", "--porcelain", "-z", "-uall"), repo)
     if rc != 0:
         return rc, []
     tokens = out.split("\0")
@@ -239,8 +250,8 @@ def git_blob_sha1(path: Path) -> str:
 
 
 def git_ls_tree_entry(repo: Path, rev: str, relpath: str) -> tuple[int, str | None, str | None, str | None, str | None]:
-    """Query exact tracked entry in `<rev>` via `git --literal-pathspecs ls-tree -z`."""
-    rc, out, _ = run_cmd(["git", "--literal-pathspecs", "ls-tree", "-z", rev, "--", relpath], repo)
+    """Query exact tracked entry in `<rev>` via `git --no-replace-objects --literal-pathspecs ls-tree -z`."""
+    rc, out, _ = run_cmd(_git_cmd("--literal-pathspecs", "ls-tree", "-z", rev, "--", relpath), repo)
     if rc != 0:
         return rc, None, None, None, None
     records = [r for r in out.split("\0") if r]
@@ -259,7 +270,7 @@ def git_ls_tree_entry(repo: Path, rev: str, relpath: str) -> tuple[int, str | No
 
 def git_ls_tree_manifest(repo: Path, rev: str) -> tuple[int, dict[str, tuple[str, str]]]:
     """Return tracked regular files (100644/100755) and symlinks (120000) in `<rev>` as `{relpath: (mode, blob_sha)}`."""
-    rc, out, _ = run_cmd(["git", "--literal-pathspecs", "ls-tree", "-r", "-z", rev], repo)
+    rc, out, _ = run_cmd(_git_cmd("--literal-pathspecs", "ls-tree", "-r", "-z", rev), repo)
     if rc != 0:
         return rc, {}
     manifest: dict[str, tuple[str, str]] = {}
@@ -277,7 +288,7 @@ def git_ls_tree_manifest(repo: Path, rev: str) -> tuple[int, dict[str, tuple[str
 
 
 def git_diff_name_only(repo: Path, base_sha: str, head_sha: str) -> tuple[int, list[str]]:
-    rc, out, _ = run_cmd(["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}..{head_sha}"], repo)
+    rc, out, _ = run_cmd(_git_cmd("diff", "--no-renames", "--name-only", "-z", f"{base_sha}..{head_sha}"), repo)
     if rc != 0:
         return rc, []
     return 0, [p for p in out.split("\0") if p]
@@ -835,7 +846,7 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
     if target_spec.upper() == "WORKTREE":
         base_ref = args.base or "HEAD"
         base_sha = git_rev_parse(repo, base_ref)
-        diff_cmd = ["git", "diff", base_sha] if base_sha else ["git", "diff"]
+        diff_cmd = _git_cmd("diff", base_sha) if base_sha else _git_cmd("diff")
         target_type = "WORKTREE"
         candidate_sha = head_sha
         verdict_cap = "Partial"
@@ -850,7 +861,7 @@ def mode_diff(args: argparse.Namespace) -> dict[str, Any]:
             }
         base_ref = args.base or f"{candidate_sha}~1"
         base_sha = git_rev_parse(repo, base_ref)
-        diff_cmd = ["git", "diff", f"{base_sha}..{candidate_sha}"] if base_sha else ["git", "show", "--format=", candidate_sha]
+        diff_cmd = _git_cmd("diff", f"{base_sha}..{candidate_sha}") if base_sha else _git_cmd("show", "--format=", candidate_sha)
         target_type = "COMMIT"
         verdict_cap = "Partial" if dirty else "GO_ELIGIBLE"
 
@@ -967,20 +978,34 @@ def parse_test_output(output: str) -> dict[str, Any]:
     if m_unit and executed is None:
         executed = sum(int(x) for x in m_unit)
 
-    # go test -v or package summary: "--- PASS:" / "--- SKIP:" / "ok  pkg/..."
+    # go test -v or package summary: "--- PASS:" / "--- SKIP:" (including indented subtests) / "ok  pkg/..."
     go_cached = bool(re.search(r"^ok\s+\S+\s+\(cached\)", output, re.M))
     go_nonverbose_fallback = False
-    go_pass = len(re.findall(r"^---\s+PASS:", output, re.M))
-    go_skip = len(re.findall(r"^---\s+SKIP:", output, re.M))
+    go_pass = len(re.findall(r"^\s*---\s+PASS:", output, re.M))
+    go_skip = len(re.findall(r"^\s*---\s+SKIP:", output, re.M))
+    go_pkg_ok_re = re.compile(r"^ok\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))")
+    go_event_re = re.compile(r"^\s*---\s+(?:PASS|SKIP|FAIL):")
+    go_pkg_reset_re = re.compile(r"^(?:FAIL|\?)\s+\S+")
+
+    # Per-package check independent of `executed is None` (catches mixed-runner & partially non-verbose Go runs)
+    go_pkg_ok_count = 0
+    saw_go_event_in_block = False
+    for raw_line in output.splitlines():
+        if go_event_re.match(raw_line):
+            saw_go_event_in_block = True
+        elif go_pkg_ok_re.match(raw_line) and "[no test files]" not in raw_line:
+            go_pkg_ok_count += 1
+            if not saw_go_event_in_block:
+                go_nonverbose_fallback = True
+            saw_go_event_in_block = False
+        elif go_pkg_reset_re.match(raw_line):
+            saw_go_event_in_block = False
+
     if go_pass or go_skip:
         executed = (executed or 0) + go_pass + go_skip
         skipped += go_skip
-    elif executed is None and re.search(r"^ok\s+\S+\s+(?:\d+\.\d+s|\(cached\))", output, re.M):
-        # Non-verbose `go test` package pass line without `[no test files]`
-        ok_pkgs = len(re.findall(r"^ok\s+\S+", output, re.M))
-        if ok_pkgs > 0:
-            executed = ok_pkgs
-            go_nonverbose_fallback = True
+    elif executed is None and go_pkg_ok_count > 0:
+        executed = go_pkg_ok_count
 
     # cargo test: "test result: ok. 5 passed; 0 failed; 1 ignored;"
     for m_rs in re.finditer(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored", output):
@@ -993,7 +1018,7 @@ def parse_test_output(output: str) -> dict[str, Any]:
         executed = sum(int(x) for x in m_js)
 
     # Generic SKIP token scan if structured counter missed it
-    if skipped == 0 and re.search(r"(?:^---\s+SKIP:|\bSKIPPED\b|\(\s*skipped=\d+\s*\))", output, re.M):
+    if skipped == 0 and re.search(r"(?:^\s*---\s+SKIP:|\bSKIPPED\b|\(\s*skipped=\d+\s*\))", output, re.M):
         skipped = 1
 
     return {
@@ -1915,9 +1940,12 @@ def _materialize_snapshot_from_git(
     if not items:
         return None, None
 
+    cat_env = os.environ.copy()
+    cat_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     proc = subprocess.Popen(
-        ["git", "cat-file", "--batch"],
+        _git_cmd("cat-file", "--batch"),
         cwd=str(repo),
+        env=cat_env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2558,6 +2586,28 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         blockers.append({"code": "NO_HEAD_COMMIT", "detail": "Unable to resolve ledger git HEAD"})
 
     # 2) Preconditions (ALL evaluated BEFORE launching --run-cmd or --live-script)
+    rep_rc, rep_refs = git_replace_refs(repo)
+    if rep_rc != 0 or rep_refs:
+        blockers.append(
+            {
+                "code": "GIT_REPLACE_REFS_FORBIDDEN",
+                "repo": str(repo),
+                "refs": rep_refs[:10],
+                "detail": "Active refs/replace/* refs are forbidden during closeout verification.",
+            }
+        )
+    if is_dual_repo:
+        lrep_rc, lrep_refs = git_replace_refs(ledger_repo)
+        if lrep_rc != 0 or lrep_refs:
+            blockers.append(
+                {
+                    "code": "GIT_REPLACE_REFS_FORBIDDEN",
+                    "repo": str(ledger_repo),
+                    "refs": lrep_refs[:10],
+                    "detail": "Active refs/replace/* refs in ledger repo are forbidden during closeout verification.",
+                }
+            )
+
     impl_rc, impl_dirty_entries = git_status_porcelain_z(repo)
     if impl_rc != 0:
         blockers.append({"code": "DIRTY_WORKTREE", "detail": f"git status failed (rc={impl_rc})"})
@@ -2700,7 +2750,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         nf_rc, diff_files = git_diff_name_only(repo, base_sha, head_sha)
         if nf_rc != 0:
             blockers.append({"code": "GIT_DIFF_FAILED", "detail": "git diff --name-only failed"})
-        d_rc, d_out, d_err = run_cmd(["git", "diff", f"{base_sha}..{head_sha}"], repo)
+        d_rc, d_out, d_err = run_cmd(_git_cmd("diff", f"{base_sha}..{head_sha}"), repo)
         if d_rc != 0:
             blockers.append({"code": "GIT_DIFF_FAILED", "detail": d_err.strip()})
         else:
@@ -2864,9 +2914,55 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
     # Freeze preconditions_failed AFTER ALL release/design/trigger/profile/blob/rerun-presence checks
     preconditions_failed = len(blockers) > 0
 
+    def _recheck_post_exec_integrity() -> None:
+        if not head_sha:
+            return
+        existing_codes = {b["code"] for b in blockers}
+        if git_rev_parse(repo, "HEAD") != head_sha and "POST_RUN_HEAD_CHANGED" not in existing_codes:
+            blockers.append({"code": "POST_RUN_HEAD_CHANGED"})
+            existing_codes.add("POST_RUN_HEAD_CHANGED")
+        post_rc, post_dirty = git_status_porcelain_z(repo)
+        if (post_rc != 0 or post_dirty) and "POST_RUN_WORKTREE_DIRTY" not in existing_codes:
+            blockers.append({"code": "POST_RUN_WORKTREE_DIRTY"})
+            existing_codes.add("POST_RUN_WORKTREE_DIRTY")
+        pr_rc, pr_refs = git_replace_refs(repo)
+        if (pr_rc != 0 or pr_refs) and "GIT_REPLACE_REFS_FORBIDDEN" not in existing_codes:
+            blockers.append({"code": "GIT_REPLACE_REFS_FORBIDDEN", "repo": str(repo), "refs": pr_refs[:10]})
+            existing_codes.add("GIT_REPLACE_REFS_FORBIDDEN")
+
+        post_gov_blockers: list[dict[str, Any]] = []
+        post_gov_warnings: list[dict[str, Any]] = []
+        check_active_governance(
+            gov_repo=repo,
+            gov_head_sha=head_sha,
+            sprint_path=None if is_dual_repo else sprint_path,
+            is_separate_ledger=False,
+            blockers=post_gov_blockers,
+            warnings=post_gov_warnings,
+        )
+        if is_dual_repo and ledger_head:
+            if git_rev_parse(ledger_repo, "HEAD") != ledger_head and "POST_RUN_LEDGER_HEAD_CHANGED" not in existing_codes:
+                blockers.append({"code": "POST_RUN_LEDGER_HEAD_CHANGED"})
+                existing_codes.add("POST_RUN_LEDGER_HEAD_CHANGED")
+            lpr_rc, lpr_refs = git_replace_refs(ledger_repo)
+            if (lpr_rc != 0 or lpr_refs) and "GIT_REPLACE_REFS_FORBIDDEN" not in existing_codes:
+                blockers.append({"code": "GIT_REPLACE_REFS_FORBIDDEN", "repo": str(ledger_repo), "refs": lpr_refs[:10]})
+                existing_codes.add("GIT_REPLACE_REFS_FORBIDDEN")
+            check_active_governance(
+                gov_repo=ledger_repo,
+                gov_head_sha=ledger_head,
+                sprint_path=sprint_path,
+                is_separate_ledger=True,
+                blockers=post_gov_blockers,
+                warnings=post_gov_warnings,
+            )
+        for pb in post_gov_blockers:
+            if pb["code"] not in existing_codes:
+                blockers.append(pb)
+                existing_codes.add(pb["code"])
+
     # 5) Independent test rerun (`--run-cmd`) with minimal toolchain env, cmd_sha256 only, zero tail
     rerun_evidence: dict[str, Any] | None = None
-    ran_child = False
     rerun_passed = False
     if args.run_cmd:
         if preconditions_failed:
@@ -2877,7 +2973,6 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
         else:
-            ran_child = True
             cmd_sha256 = hashlib.sha256(args.run_cmd.encode("utf-8")).hexdigest()
             run_env = _build_run_cmd_env(list(args.run_env_pass or []))
             rc, out, err = run_cmd(args.run_cmd, repo, shell=True, env=run_env)
@@ -2945,6 +3040,8 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 and effective_executed > 0
                 and (parsed["skipped_count"] == 0 or bool(args.allow_skip))
             )
+            # Recheck BOTH repos IMMEDIATELY after --run-cmd and BEFORE dispatching --live-script
+            _recheck_post_exec_integrity()
 
     # 6) Direct snapshot-executed `--live-script` (ONLY after --run-cmd passed and zero blockers remain)
     live_evidence: dict[str, Any] | None = None
@@ -2957,7 +3054,6 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 }
             )
         else:
-            ran_child = True
             expected_checks = profile["required_checks"] if profile else list(args.expect_live_check or [])
             expected_target = profile["expected_target"] if profile else args.expect_live_target
             if profile:
@@ -2980,41 +3076,8 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
                 live_timeout=live_timeout,
                 blockers=blockers,
             )
-
-    # 7) Final post-execution integrity recheck across BOTH repos (after --run-cmd and/or --live-script)
-    if ran_child and head_sha:
-        if git_rev_parse(repo, "HEAD") != head_sha:
-            blockers.append({"code": "POST_RUN_HEAD_CHANGED"})
-        post_rc, post_dirty = git_status_porcelain_z(repo)
-        if post_rc != 0 or post_dirty:
-            blockers.append({"code": "POST_RUN_WORKTREE_DIRTY"})
-
-        post_gov_blockers: list[dict[str, Any]] = []
-        post_gov_warnings: list[dict[str, Any]] = []
-        check_active_governance(
-            gov_repo=repo,
-            gov_head_sha=head_sha,
-            sprint_path=None if is_dual_repo else sprint_path,
-            is_separate_ledger=False,
-            blockers=post_gov_blockers,
-            warnings=post_gov_warnings,
-        )
-        if is_dual_repo and ledger_head:
-            if git_rev_parse(ledger_repo, "HEAD") != ledger_head:
-                blockers.append({"code": "POST_RUN_LEDGER_HEAD_CHANGED"})
-            check_active_governance(
-                gov_repo=ledger_repo,
-                gov_head_sha=ledger_head,
-                sprint_path=sprint_path,
-                is_separate_ledger=True,
-                blockers=post_gov_blockers,
-                warnings=post_gov_warnings,
-            )
-        existing_codes = {b["code"] for b in blockers}
-        for pb in post_gov_blockers:
-            if pb["code"] not in existing_codes:
-                blockers.append(pb)
-                existing_codes.add(pb["code"])
+            # Final post-live integrity recheck across BOTH repos
+            _recheck_post_exec_integrity()
 
     # 8) Doc cursor hygiene checks (warnings only — never hard-block)
     progress = ledger_repo / "docs/task/progress.md"
@@ -3062,7 +3125,7 @@ def mode_close(args: argparse.Namespace) -> dict[str, Any]:
         "ledger": ledger_info,
         "rerun": rerun_evidence,
         "live": live_evidence,
-        "verdict_cap": "Complete" if ok else "Partial",
+        "verdict_cap": "Complete" if (ok and formal_release_bound) else "Partial",
         "ok": ok,
         "blockers": blockers,
         "warnings": warnings,

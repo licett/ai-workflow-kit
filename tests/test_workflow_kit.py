@@ -280,7 +280,9 @@ class TestWorkflowKitTierA(unittest.TestCase):
             ])
             self.assertEqual(p_custom3.returncode, 0, p_custom3.stdout)
             c3_data = json.loads(p_custom3.stdout)
-            self.assertEqual(c3_data["verdict_cap"], "Complete")
+            self.assertTrue(c3_data["ok"])
+            self.assertFalse(c3_data["formal_release_bound"])
+            self.assertEqual(c3_data["verdict_cap"], "Partial")
             self.assertEqual(c3_data["rerun"]["executed_count"], 3)
 
             # Standalone close WITHOUT --base preserves rerun and warns DIFF_UNASSESSED
@@ -300,7 +302,9 @@ class TestWorkflowKitTierA(unittest.TestCase):
             ])
             self.assertEqual(p_ok.returncode, 0, p_ok.stdout)
             ok_data = json.loads(p_ok.stdout)
-            self.assertEqual(ok_data["verdict_cap"], "Complete")
+            self.assertTrue(ok_data["ok"])
+            self.assertFalse(ok_data["formal_release_bound"])
+            self.assertEqual(ok_data["verdict_cap"], "Partial")
             self.assertEqual(ok_data["rerun"]["executed_count"], 1)
             self.assertEqual(ok_data["rerun"]["skipped_count"], 0)
             self.assertNotIn("DIFF_UNASSESSED", {w["code"] for w in ok_data["warnings"]})
@@ -2137,6 +2141,159 @@ class TestWorkflowKitTierA(unittest.TestCase):
             self.assertIn("LIVE_SCRIPT_LAUNCH_FAILED", src_text)
             tpl_text = (REPO_ROOT / "skills" / "sprint-close-auditor" / "references" / "closeout-template.md").read_text(encoding="utf-8")
             self.assertIn("unit-test receipt", tpl_text)
+
+    def test_19_v32_round3_4_findings_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            impl = base / "impl"
+            ledger = base / "ledger"
+            impl.mkdir()
+            ledger.mkdir()
+            init_git_repo(impl)
+            init_git_repo(ledger)
+
+            live_marker = base / "live_ran_r3"
+            (impl / "scripts").mkdir()
+            probe = impl / "scripts" / "probe.sh"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "if [ -n \"${LIVE_MARKER:-}\" ]; then echo ran > \"${LIVE_MARKER}\"; fi\n"
+                "echo 'DEVFLOW_LIVE_TARGET=prod'\n"
+                "echo \"DEVFLOW_LIVE_REVISION=${PROBE_REV}\"\n"
+                "echo 'DEVFLOW_LIVE_CHECK_PASS=ok_check'\n"
+                "echo 'DEVFLOW_LIVE_CHECKS=1'\n",
+                encoding="utf-8",
+            )
+            os.chmod(probe, 0o755)
+            (impl / "app.py").write_text("x = 1\n", encoding="utf-8")
+            run(["git", "add", "."], impl)
+            run(["git", "commit", "-q", "-m", "base"], impl)
+            base_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+
+            (impl / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            run(["git", "add", "Dockerfile"], impl)
+            run(["git", "commit", "-q", "-m", "add dockerfile"], impl)
+            head_sha = run(["git", "rev-parse", "HEAD"], impl).stdout.strip()
+            blob_sha = run(["git", "rev-parse", f"{head_sha}:scripts/probe.sh"], impl).stdout.strip()
+
+            (ledger / "docs" / "sprint").mkdir(parents=True)
+            sprint_rel = "docs/sprint/sprint3.md"
+            (ledger / sprint_rel).write_text(
+                "# Sprint 3\nSprint type: engineering\n\n"
+                "### Pack: P1 (Tier: T3)\n"
+                "- **WHY**: deploy\n- **WHAT**: docker\n- **WHERE**: `Dockerfile`\n"
+                "- **HOW MUCH**: 1 file\n- **TRUTH / PROXY**: live\n- **PITFALLS HIT**: none\n"
+                "- **DONE**: `echo DEVFLOW_TESTS_EXECUTED=1`\n- **DON'T**: none\n- **Rollback**: revert\n",
+                encoding="utf-8",
+            )
+            run(["git", "add", "."], ledger)
+            run(["git", "commit", "-q", "-m", "ledger"], ledger)
+            ledger_sha = run(["git", "rev-parse", "HEAD"], ledger).stdout.strip()
+
+            profile = base / "profile.json"
+            profile.write_text(json.dumps({
+                "script_path": "scripts/probe.sh",
+                "script_blob_sha": blob_sha,
+                "allowed_args": [],
+                "expected_target": "prod",
+                "required_checks": ["ok_check"],
+                "allowed_env_vars": ["PROBE_REV", "LIVE_MARKER"],
+            }), encoding="utf-8")
+
+            env_ok = os.environ.copy()
+            env_ok["PROBE_REV"] = head_sha
+            env_ok["LIVE_MARKER"] = str(live_marker)
+
+            # Finding #1a: Indented Go subtest `    --- SKIP:` MUST count as skipped_count == 1 -> UNEXEMPTED_SKIP_IN_TEST_OUTPUT
+            p_subskip = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd",
+                "printf '=== RUN TestParent\\n=== RUN TestParent/Sub\\n    --- SKIP: TestParent/Sub (0.00s)\\n--- PASS: TestParent (0.00s)\\nok example.com/pkg 0.01s\\n'",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_subskip.returncode, 1, p_subskip.stdout)
+            d_subskip = json.loads(p_subskip.stdout)
+            self.assertEqual(d_subskip["rerun"]["skipped_count"], 1)
+            self.assertIn("UNEXEMPTED_SKIP_IN_TEST_OUTPUT", {b["code"] for b in d_subskip["blockers"]})
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run when indented Go subtest skipped")
+
+            # Finding #1b: Mixed pytest + non-verbose Go `ok` line -> NONVERBOSE_GO_TEST_RUN under --release-close
+            p_mixed = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "printf '1 passed in 0.1s\\nok example.com/pkg 0.01s\\n'",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_mixed.returncode, 1, p_mixed.stdout)
+            self.assertIn("NONVERBOSE_GO_TEST_RUN", {b["code"] for b in json.loads(p_mixed.stdout)["blockers"]})
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run on mixed non-verbose Go output")
+
+            # Finding #2: --run-cmd dirtying worktree (while exiting 0) MUST block --live-script BEFORE dispatch!
+            p_dirty_run = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "echo mutated > stray_before_live.txt && echo DEVFLOW_TESTS_EXECUTED=1",
+                "--json",
+            ], env=env_ok)
+            self.assertEqual(p_dirty_run.returncode, 1, p_dirty_run.stdout)
+            b_dirty_run = {b["code"] for b in json.loads(p_dirty_run.stdout)["blockers"]}
+            self.assertIn("POST_RUN_WORKTREE_DIRTY", b_dirty_run)
+            self.assertIn("LIVE_SKIPPED_PRECONDITION_FAILED", b_dirty_run)
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run if --run-cmd dirtied worktree")
+            (impl / "stray_before_live.txt").unlink()
+
+            # Finding #4: Stage-1 standalone unit receipt -> ok=True, formal_release_bound=False, verdict_cap="Partial";
+            #             Full --release-close -> ok=True, formal_release_bound=True, verdict_cap="Complete"
+            p_stage1 = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close",
+                "--repo", str(impl), "--expected-head", head_sha,
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_stage1.returncode, 0, p_stage1.stdout)
+            d_stage1 = json.loads(p_stage1.stdout)
+            self.assertTrue(d_stage1["ok"])
+            self.assertFalse(d_stage1["formal_release_bound"])
+            self.assertEqual(d_stage1["verdict_cap"], "Partial")
+
+            p_rel = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_rel.returncode, 0, p_rel.stdout)
+            d_rel = json.loads(p_rel.stdout)
+            self.assertTrue(d_rel["ok"])
+            self.assertTrue(d_rel["formal_release_bound"])
+            self.assertEqual(d_rel["verdict_cap"], "Complete")
+            self.assertTrue(live_marker.exists())
+
+            # Finding #3: Active refs/replace/* MUST block with GIT_REPLACE_REFS_FORBIDDEN and --no-replace-objects ignores it
+            fake_blob = run(["git", "hash-object", "-w", "--stdin"], impl, stdin_text="#!/bin/sh\necho SPOOFED\n").stdout.strip()
+            run(["git", "replace", blob_sha, fake_blob], impl)
+            live_marker.unlink()
+            p_rep = run([
+                sys.executable, str(DEVFLOW_CHECK), "--mode", "close", "--release-close",
+                "--repo", str(impl), "--ledger-repo", str(ledger),
+                "--base", base_sha, "--expected-head", head_sha, "--expected-ledger-head", ledger_sha,
+                "--sprint", sprint_rel, "--live-profile", str(profile),
+                "--run-cmd", "echo DEVFLOW_TESTS_EXECUTED=1", "--json",
+            ], env=env_ok)
+            self.assertEqual(p_rep.returncode, 1, p_rep.stdout)
+            b_rep = {b["code"] for b in json.loads(p_rep.stdout)["blockers"]}
+            self.assertIn("GIT_REPLACE_REFS_FORBIDDEN", b_rep)
+            self.assertFalse(live_marker.exists(), "--live-script MUST NOT run when refs/replace/* exists")
+            # Confirm devflow_check's git cat-file --batch uses --no-replace-objects
+            self.assertIn("--no-replace-objects", DEVFLOW_CHECK.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
